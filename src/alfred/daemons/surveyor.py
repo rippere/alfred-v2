@@ -468,14 +468,19 @@ class SurveyorDaemon(BaseDaemon):
         for cid, members in cluster_members.items():
             key = f"semantic_{cid}"
             existing = state.clusters.get(key)
-            state.clusters[key] = ClusterState(
-                cluster_id=cid,
-                cluster_type="semantic",
-                label=existing.label if existing else [],
-                member_files=members,
-                last_labeled=existing.last_labeled if existing else "",
-                consolidated_chunk_id=existing.consolidated_chunk_id if existing else "",
-            )
+            if existing is None:
+                state.clusters[key] = ClusterState(
+                    cluster_id=cid,
+                    cluster_type="semantic",
+                    member_files=members,
+                )
+            else:
+                # In place: the label/synthesis bookkeeping rides along, and a
+                # consolidator pass holding this object keeps writing to the
+                # one that gets saved.
+                existing.cluster_id = cid
+                existing.cluster_type = "semantic"
+                existing.member_files = members
 
         try:
             from alfred.store.graph import GraphStore
