@@ -404,7 +404,7 @@ def query(
         table.add_column("Type", width=12)
         table.add_column("Source")
         for i, hit in enumerate(result.hits, 1):
-            score = hit.rerank_score if hit.rerank_score else hit.score
+            score = hit.rerank_score if hit.rerank_score is not None else hit.score
             color = "green" if score >= 0.70 else "yellow" if score >= 0.40 else "dim"
             table.add_row(
                 str(i),
