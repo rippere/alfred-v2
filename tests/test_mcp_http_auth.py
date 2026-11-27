@@ -248,3 +248,188 @@ def test_token_comparison_is_constant_time(monkeypatch, served_app):
         )
     assert ok.status_code == 200
     assert bad.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# RFC 6750 challenge, the 2026-07-28 discover path, a real client over loopback,
+# and the version-gated http_app options. Run on fastmcp 3.2.4 and 4.x alike.
+# ---------------------------------------------------------------------------
+
+import asyncio  # noqa: E402
+import socket  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+from alfred.mcp import compat  # noqa: E402
+
+DISCOVER_BODY = {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "server/discover",
+    "params": {"protocolVersion": "2026-07-28"},
+}
+
+
+def test_missing_token_gets_bearer_challenge(monkeypatch, served_app):
+    monkeypatch.setenv("ALFRED_HTTP_TOKEN", TOKEN)
+    with TestClient(served_app()) as client:
+        resp = client.post("/mcp", json=INIT_BODY, headers=INIT_HEADERS)
+    assert resp.status_code == 401
+    assert resp.headers["www-authenticate"] == 'Bearer realm="alfred"'
+
+
+def test_wrong_token_gets_invalid_token_challenge(monkeypatch, served_app):
+    monkeypatch.setenv("ALFRED_HTTP_TOKEN", TOKEN)
+    with TestClient(served_app()) as client:
+        resp = client.post(
+            "/mcp", json=INIT_BODY, headers={**INIT_HEADERS, "Authorization": "Bearer nope"}
+        )
+    assert resp.status_code == 401
+    assert resp.headers["www-authenticate"] == 'Bearer realm="alfred", error="invalid_token"'
+    assert TOKEN not in resp.text and TOKEN not in resp.headers["www-authenticate"]
+
+
+def test_2026_07_28_discover_without_token_is_rejected(monkeypatch, served_app):
+    """The new protocol's first request must hit the same wall as initialize."""
+    monkeypatch.setenv("ALFRED_HTTP_TOKEN", TOKEN)
+    with TestClient(served_app()) as client:
+        resp = client.post("/mcp", json=DISCOVER_BODY, headers=INIT_HEADERS)
+    assert resp.status_code == 401
+    assert resp.headers["www-authenticate"].startswith("Bearer ")
+
+
+def test_no_tasks_and_no_skills_on_http(monkeypatch, served_app):
+    monkeypatch.delenv("ALFRED_HTTP_TOKEN", raising=False)
+    app = served_app()
+    mcp = app.state.fastmcp_server
+    assert "io.modelcontextprotocol/tasks" not in set(getattr(mcp, "_extensions", {}) or {})
+    tools = asyncio.run(mcp.list_tools())
+    assert len(tools) == 7
+
+    resources = asyncio.run(mcp.list_resources())
+    assert not [r for r in resources if str(r.uri).startswith("skill://")]
+
+
+def _free_port(start: int = 18765) -> int:
+    """First free loopback port at or above ``start`` (never the live 8765)."""
+    for port in range(start, start + 200):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("no free port >= 18765")
+
+
+@pytest.fixture
+def live_server(monkeypatch, served_app):
+    """Serve the run_server()-built app (auth attached) on 127.0.0.1:<free port>."""
+    import uvicorn
+
+    real_server_cls = uvicorn.Server  # captured before served_app patches uvicorn.run
+    monkeypatch.setenv("ALFRED_HTTP_TOKEN", TOKEN)
+    app = served_app()
+    port = _free_port()
+    assert port != 8765 and port >= 18765
+
+    server = real_server_cls(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    for _ in range(200):
+        if server.started:
+            break
+        time.sleep(0.025)
+    assert server.started, "uvicorn did not start"
+    try:
+        yield f"http://127.0.0.1:{port}/mcp"
+    finally:
+        server.should_exit = True
+        thread.join(10)
+
+
+def _client_call(url: str, token: str):
+    import fastmcp
+    from fastmcp.client.transports import StreamableHttpTransport
+
+    async def go():
+        client = fastmcp.Client(
+            StreamableHttpTransport(url, headers={"Authorization": f"Bearer {token}"})
+        )
+        async with client:
+            tools = await client.list_tools()
+            status = (await client.call_tool("vault_status", {})).data
+            return sorted(t.name for t in tools), status
+
+    return asyncio.run(go())
+
+
+def test_401_401_200_through_a_real_client(live_server):
+    import httpx
+
+    no_header = httpx.post(live_server, json=INIT_BODY, headers=INIT_HEADERS)
+    wrong = httpx.post(
+        live_server, json=INIT_BODY, headers={**INIT_HEADERS, "Authorization": "Bearer nope"}
+    )
+    assert (no_header.status_code, wrong.status_code) == (401, 401)
+    assert "www-authenticate" in no_header.headers and "www-authenticate" in wrong.headers
+
+    names, status = _client_call(live_server, TOKEN)
+    assert len(names) == 7 and "vault_query" in names
+    assert status["files_tracked"] == 0
+
+    with pytest.raises(Exception) as excinfo:
+        _client_call(live_server, "wrong-token")
+    # 3.x surfaces the transport's HTTPStatusError (401); 4.x wraps the rejected
+    # response in an MCPError. Either way the call never reached a tool.
+    err = excinfo.value
+    if compat.fastmcp_major() >= 4:
+        assert type(err).__name__ == "MCPError", repr(err)
+    else:
+        assert "401" in str(err), repr(err)
+
+
+def _session_manager(app):
+    route = next(r for r in app.routes if getattr(r, "path", "") == "/mcp")
+    return route.app.session_manager
+
+
+def test_gated_http_app_options_snapshot(monkeypatch, served_app):
+    """4.x: no Host/Origin guard (Bearer is the gate) and no idle expiry, like 3.x."""
+    monkeypatch.delenv("ALFRED_HTTP_TOKEN", raising=False)
+    app = served_app()
+    with TestClient(app):
+        sm = _session_manager(app)
+        if compat.fastmcp_major() >= 4:
+            assert sm.session_idle_timeout is None
+            assert sm.security_settings.enable_dns_rebinding_protection is False
+        else:
+            assert getattr(sm, "session_idle_timeout", None) is None
+
+    if compat.fastmcp_major() >= 4:
+        import fastmcp
+
+        # The override is scoped to app construction and restored afterwards.
+        assert fastmcp.settings.http_session_idle_timeout == "auto"
+
+
+@pytest.mark.skipif(compat.fastmcp_major() < 4, reason="4.x default differs; 3.x has none")
+def test_without_the_override_4x_would_expire_idle_sessions(monkeypatch, served_app):
+    """Control for the snapshot: plain http_app(None) means the 1800 s default."""
+    monkeypatch.delenv("ALFRED_HTTP_TOKEN", raising=False)
+    mcp = served_app().state.fastmcp_server
+    plain = mcp.http_app(transport="streamable-http", session_idle_timeout=None)
+    with TestClient(plain):
+        assert _session_manager(plain).session_idle_timeout == 1800
+
+
+def test_repo_unit_file_matches_the_deployed_shape():
+    unit = (Path(__file__).resolve().parents[1] / "deploy/systemd/alfred-mcp-http.service").read_text()
+    assert "EnvironmentFile=/home/rippere/.config/alfred/http-token.env" in unit
+    assert 'ALFRED_HTTP_HOST="$(tailscale ip -4)"' in unit
+    assert "ExecStartPre=" in unit
+    assert 'Environment="MALLOC_ARENA_MAX=2"' in unit
+    assert "MemoryMax=3G" in unit and "MemoryHigh=2G" in unit and "MemorySwapMax=512M" in unit
+    assert "localhost only" not in unit
+    directives = [ln for ln in unit.splitlines() if ln and not ln.lstrip().startswith("#")]
+    assert not [ln for ln in directives if "0.0.0.0" in ln]
