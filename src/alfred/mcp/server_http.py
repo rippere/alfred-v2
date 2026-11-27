@@ -24,11 +24,20 @@ guarantee — it passes every config-level check while the door stands open.
 
 The stdio server (server.py) for the desktop remains unchanged.
 
+No tasks and no skills here, on any fastmcp version: tasks would die on every
+watchdog/deploy restart and land in an anonymous Docket keyspace behind the
+custom middleware, and a malformed SKILL.md raises at startup, which would
+crash-loop a network unit under Restart=on-failure. The server gets
+``instructions=`` only. On fastmcp 4.x the http_app is built with Host/Origin
+protection off (the Bearer middleware is the gate) and no session idle expiry,
+matching 3.x behaviour.
+
 Tool bodies live in alfred.mcp.tools (shared with the stdio and meta
 servers); this module only owns the HTTP transport + Bearer-auth specifics.
 """
 from __future__ import annotations
 
+import contextlib
 import hmac
 import os
 from pathlib import Path
@@ -36,6 +45,15 @@ from pathlib import Path
 import structlog
 
 log = structlog.get_logger()
+
+SERVER_NAME = "alfred"
+AUTH_REALM = "alfred"
+
+INSTRUCTIONS = (
+    "Alfred vault over HTTP: the MAIN knowledge vault only; a Bearer token is required.\n"
+    "On the vault host itself, use the stdio server instead.\n"
+    "Synthesis is local and slow; pass synthesis=False when you only need sources."
+)
 
 
 def _make_auth_middleware(token: str | None):
@@ -55,7 +73,14 @@ def _make_auth_middleware(token: str | None):
             # Constant-time: a short-circuiting == leaks the token byte-by-byte via timing.
             if hmac.compare_digest(auth_header, f"Bearer {token}"):
                 return await call_next(request)
-            return Response("Unauthorized", status_code=401)
+            # RFC 6750: say which scheme is expected; flag a presented-but-bad
+            # credential as invalid_token (a missing one gets no error code).
+            challenge = f'Bearer realm="{AUTH_REALM}"'
+            if auth_header:
+                challenge += ', error="invalid_token"'
+            return Response(
+                "Unauthorized", status_code=401, headers={"WWW-Authenticate": challenge}
+            )
 
     return BearerAuthMiddleware
 
@@ -87,30 +112,69 @@ def _attach_auth_middleware(app, token: str) -> None:
         )
 
 
+@contextlib.contextmanager
+def _no_session_idle_expiry():
+    """Disable 4.x's streamable-HTTP session idle expiry while the app is built.
+
+    ``http_app(session_idle_timeout=None)`` does NOT mean "never": None falls
+    back to ``fastmcp.settings.http_session_idle_timeout`` ("auto", the SDK's
+    1800 s). The only way to get 3.x's no-expiry behaviour is a None setting,
+    which is read once, at app construction, so it is set for that call only.
+    """
+    import fastmcp
+
+    settings = fastmcp.settings
+    if not hasattr(settings, "http_session_idle_timeout"):
+        yield
+        return
+    previous = settings.http_session_idle_timeout
+    settings.http_session_idle_timeout = None
+    try:
+        yield
+    finally:
+        settings.http_session_idle_timeout = previous
+
+
+def build_http_app(mcp) -> object:
+    """Build the streamable-http ASGI app, with 4.x-only options behind a gate."""
+    from alfred.mcp import compat
+
+    if compat.http_app_accepts("host_origin_protection", "session_idle_timeout"):
+        with _no_session_idle_expiry():
+            return mcp.http_app(transport="streamable-http", host_origin_protection=False)
+    return mcp.http_app(transport="streamable-http")
+
+
+def build_http_server(deps) -> object:
+    """Construct the HTTP vault server (no tasks, no skills) without serving it."""
+    from alfred.mcp.app import build_server
+    from alfred.mcp.tools import register_tools
+
+    return build_server(
+        SERVER_NAME,
+        instructions=INSTRUCTIONS,
+        register=lambda mcp, tasks_on: register_tools(mcp, deps, enable_tasks=False),
+        enable_tasks=False,
+    )
+
+
 def run_server(config_path: Path, host: str = "127.0.0.1", port: int = 8765) -> None:
     """Start the FastMCP HTTP/SSE server. Blocks until interrupted."""
     try:
-        import fastmcp
+        import fastmcp  # noqa: F401
         import uvicorn
     except ImportError:
         raise SystemExit("fastmcp not installed. Run: uv pip install fastmcp")
 
     from alfred.config import AlfredConfig
-    from alfred.mcp.tools import ToolDeps, register_tools
-    from alfred.query.engine import QueryEngine
-    from alfred.store.state import StateStore
+    from alfred.mcp.server import deps_from_config
 
     cfg = AlfredConfig.load(config_path)
-    state_store = StateStore(cfg.state_path)
-    state_store.load()
-    engine = QueryEngine(cfg)
-
-    mcp = fastmcp.FastMCP("alfred")
-    register_tools(mcp, ToolDeps(cfg=cfg, state_store=state_store, engine=engine))
+    mcp = build_http_server(deps_from_config(cfg))
 
     # Build the ASGI app explicitly rather than letting mcp.run() own it, so the
     # auth middleware can be attached to a real app and verified before we bind.
-    app = mcp.http_app(transport="streamable-http")
+    app = build_http_app(mcp)
 
     # Optional Bearer-token authentication. Unset -> open (documented mode). But SET is
     # all-or-nothing: a set-but-empty token must never degrade to open, because that is

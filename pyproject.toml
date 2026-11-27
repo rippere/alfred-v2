@@ -49,3 +49,7 @@ alfred = "alfred.cli:app"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+# MCP skills (served on fastmcp 4.x by alfred.mcp.app.build_server)
+"alfred.mcp" = ["skills/*/*/SKILL.md"]

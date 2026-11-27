@@ -21,10 +21,25 @@ Two consumption patterns:
   assuming one global engine.
 
 Retrieval defaults (top_k, use_hopfield, ...) live in ``alfred.mcp.defaults``.
+
+Concurrency. Both fastmcp 3.2.4 and 4.x run tool bodies in worker threads, so
+every guard here is a ``threading`` primitive and none is held across an await:
+
+- ``QUERY_GATE`` bounds concurrent vault queries per process (one query peaks
+  around 1.3 GB against a 3 GB cgroup cap). A caller that can't get a slot
+  within ``QUERY_GATE_TIMEOUT_S`` gets a structured ``busy`` error.
+- Read-only tools (status, api_cost, entity_lookup) load a throwaway
+  StateStore per call, so they never mutate the store vault_feedback writes.
+- vault_feedback holds a per-ToolDeps lock across load -> mutate -> save.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import contextlib
+import functools
+import os
+import threading
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from typing import Any
 
 import structlog
@@ -34,14 +49,63 @@ from alfred.mcp.defaults import DEFAULT_TOP_K, build_query_options, validate_res
 
 log = structlog.get_logger()
 
+QUERY_SLOTS = max(1, int(os.environ.get("ALFRED_MCP_QUERY_SLOTS", "1")))
+QUERY_GATE_TIMEOUT_S = float(os.environ.get("ALFRED_MCP_QUERY_GATE_TIMEOUT_S", "240"))
+#: Suggested back-off in a ``busy`` response.
+BUSY_RETRY_AFTER_S = 30
+QUERY_GATE = threading.BoundedSemaphore(QUERY_SLOTS)
+
+
+def busy_response() -> dict[str, Any]:
+    return {
+        "error": "busy",
+        "detail": (
+            f"all {QUERY_SLOTS} vault query slot(s) stayed in use for "
+            f"{QUERY_GATE_TIMEOUT_S:.0f}s; retry later"
+        ),
+        "retry_after_s": BUSY_RETRY_AFTER_S,
+    }
+
+
+@contextlib.contextmanager
+def query_slot(timeout: float | None = None) -> Iterator[bool]:
+    """Hold one QUERY_GATE slot for the block; yields False if none came free.
+
+    Blocking: call it from a worker thread, never on the event loop. The gate
+    is looked up at call time so tests can swap in a differently sized one.
+    """
+    gate = QUERY_GATE
+    acquired = gate.acquire(timeout=QUERY_GATE_TIMEOUT_S if timeout is None else timeout)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            gate.release()
+
 
 @dataclass
 class ToolDeps:
     """Dependencies a single-vault MCP server binds its tools to."""
 
     cfg: Any  # AlfredConfig
-    state_store: Any  # StateStore
+    state_store: Any  # StateStore, shared; written only by vault_feedback
     engine: Any  # QueryEngine
+    #: Builds the per-call store for read-only tools. Defaults to a fresh
+    #: StateStore(cfg.state_path); tests inject stubs.
+    readonly_store_factory: Callable[[], Any] | None = None
+    feedback_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def readonly_store(self) -> Any:
+        if self.readonly_store_factory is not None:
+            return self.readonly_store_factory()
+        from alfred.store.state import StateStore
+
+        return StateStore(self.cfg.state_path)
+
+
+def _score(hit: Any) -> float:
+    """rerank_score when the reranker scored the hit (0.0 included), else score."""
+    return round(hit.rerank_score if hit.rerank_score is not None else hit.score, 4)
 
 
 # ---------------------------------------------------------------------------
@@ -55,18 +119,44 @@ def vault_query_impl(
     top_k: int = DEFAULT_TOP_K,
     synthesis: bool = True,
 ) -> dict[str, Any]:
-    """Full RAG query against one vault's QueryEngine."""
+    """Full RAG query against one vault's QueryEngine.
+
+    Blocking (gate wait + engine work): run it in a worker thread. Invalid
+    arguments raise ValueError before a slot is taken. Failures are shaped per
+    section: a retrieval stage failure returns ``{error, stage}``; a synthesis
+    failure still returns the sources, plus ``synthesis_error``.
+    """
+    from alfred.query.engine import QueryStageError, SynthesisUnavailable
+
     opts = build_query_options(top_k=top_k, include_synthesis=synthesis)
-    result = engine.query(query, opts)
+    with query_slot() as acquired:
+        if not acquired:
+            return busy_response()
+        synthesis_error = None
+        try:
+            result = engine.query(query, opts)
+        except QueryStageError as e:
+            record_failure("mcp.query_stage_failed", error=e, stage=e.stage)
+            return {"error": str(e.cause), "stage": e.stage}
+        except SynthesisUnavailable as e:
+            result = e.result
+            synthesis_error = str(e)
+        except Exception as e:  # noqa: BLE001 - any other stage: report, don't crash the call
+            record_failure("mcp.query_failed", error=e)
+            return {"error": f"{type(e).__name__}: {e}", "stage": "query"}
+
     sources = [
-        {"path": h.rel_path, "type": h.record_type, "score": round(h.rerank_score or h.score, 4)}
+        {"path": h.rel_path, "type": h.record_type, "score": _score(h)}
         for h in result.hits
     ]
-    return {
+    out: dict[str, Any] = {
         "answer": result.answer or "",
         "sources": sources,
         "wiki_hit": result.wiki_hit.rel_path if result.wiki_hit else None,
     }
+    if synthesis_error is not None:
+        out["synthesis_error"] = synthesis_error
+    return out
 
 
 def vault_search_impl(
@@ -227,15 +317,21 @@ def vault_feedback_impl(
 # ---------------------------------------------------------------------------
 
 
-def register_tools(mcp: Any, deps: ToolDeps) -> None:
+def register_tools(mcp: Any, deps: ToolDeps, *, enable_tasks: bool = False) -> list[str]:
     """Bind the seven single-vault tools onto a FastMCP instance.
 
-    The wrappers' names, signatures, and docstrings are the MCP contract
-    that clients depend on — keep them verbatim; only the bodies delegate.
-    """
+    The wrappers' names, parameter names, and docstrings are the MCP contract
+    that clients (and the PR #26 vault-access hook) depend on; only the bodies
+    delegate. Returns the names of the tools declared task-capable.
 
-    @mcp.tool()
-    def vault_query(
+    ``enable_tasks`` adds ``task=True`` to vault_query only. It must be False
+    unless fastmcp_tasks is installed (``alfred.mcp.app.build_server`` enforces
+    this), and on 3.2.4 the ``task`` keyword is never passed at all.
+    """
+    query_tool = mcp.tool(task=True) if enable_tasks else mcp.tool()
+
+    @query_tool
+    async def vault_query(
         query: str,
         top_k: int = 8,
         synthesis: bool = True,
@@ -247,7 +343,13 @@ def register_tools(mcp: Any, deps: ToolDeps) -> None:
             top_k: Number of chunks to retrieve (default 8)
             synthesis: Include LLM synthesis of results (default True)
         """
-        return vault_query_impl(deps.engine, query, top_k=top_k, synthesis=synthesis)
+        import anyio
+
+        return await anyio.to_thread.run_sync(
+            functools.partial(
+                vault_query_impl, deps.engine, query, top_k=top_k, synthesis=synthesis
+            )
+        )
 
     @mcp.tool()
     def vault_search(
@@ -275,7 +377,7 @@ def register_tools(mcp: Any, deps: ToolDeps) -> None:
         Args:
             entity_name: Name of the entity (person, concept, project, etc.)
         """
-        return vault_entity_lookup_impl(deps.cfg, deps.state_store, entity_name)
+        return vault_entity_lookup_impl(deps.cfg, deps.readonly_store(), entity_name)
 
     @mcp.tool()
     def vault_read_record(rel_path: str) -> dict[str, Any]:
@@ -289,17 +391,17 @@ def register_tools(mcp: Any, deps: ToolDeps) -> None:
     @mcp.tool()
     def vault_status() -> dict[str, Any]:
         """Return current vault statistics."""
-        return vault_status_impl(deps.state_store)
+        return vault_status_impl(deps.readonly_store())
 
     @mcp.tool()
     def vault_api_cost() -> dict[str, Any]:
-        """Return today's Anthropic API call count and estimated cost.
+        """Return today's LLM call count and estimated cost (legacy counters).
 
-        Reads the daily counters persisted in state.json. Cost is estimated
-        using claude-sonnet-4-6 pricing: $3.00/M input, $0.30/M cached input,
-        $15.00/M output tokens.
+        Reads the daily counters persisted in state.json. Synthesis and the
+        daemons now run on a local Ollama model, which costs nothing per call,
+        so the cost figure only reflects any remaining metered calls.
         """
-        return vault_api_cost_impl(deps.state_store)
+        return vault_api_cost_impl(deps.readonly_store())
 
     @mcp.tool()
     def vault_feedback(path: str, signal: int, query: str = "") -> dict[str, Any]:
@@ -311,4 +413,9 @@ def register_tools(mcp: Any, deps: ToolDeps) -> None:
         path: relative vault path as returned by vault_query (e.g. 'sessions/my-note.md')
         query: optional — the query that surfaced this result (for audit log)
         """
-        return vault_feedback_impl(deps.cfg, deps.state_store, path, signal, query=query)
+        # load -> mutate -> save on the shared store must not interleave with
+        # another feedback call (each would save over the other's mutation).
+        with deps.feedback_lock:
+            return vault_feedback_impl(deps.cfg, deps.state_store, path, signal, query=query)
+
+    return ["vault_query"] if enable_tasks else []

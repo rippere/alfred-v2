@@ -1,3 +1,12 @@
+# Vaults the meta MCP server (mcp__alfred__*) may fan out to.
+#
+# Per-vault flags (enforced in src/alfred/mcp/meta_server.py, not by prompts):
+#   mcp_exposed: false  -> the vault is never loaded, queried, searched, looked
+#                          up, or named by the meta server; status reports only
+#                          a count of hidden vaults. Default: not local_only.
+#   local_only: true    -> inference for this vault must stay on this machine.
+#                          If exposed, its ollama base_url must be a loopback IP
+#                          literal, or the meta server refuses the vault.
 vaults:
   - name: ai-systems
     config: /home/rippere/alfred-v2/config.yaml
@@ -9,6 +18,8 @@ vaults:
     config: /home/rippere/alfred-v2/config-personal.yaml
   - name: employment
     config: /home/rippere/alfred-v2/config-employment.yaml
+    local_only: true
+    mcp_exposed: false   # employer-proprietary: never reaches cloud-facing MCP context
 
 meta_server:
   top_k_per_vault: 5

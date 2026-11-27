@@ -4,3 +4,9 @@ vault:
   path: /mnt/external/vault-employment
 
 data_dir: ./data-employment
+
+# Pinned, not inherited: this vault's embedding and LLM calls must stay on this
+# machine's Ollama. A loopback IP literal (not "localhost") so name resolution
+# can't move it, and so the meta server's local_only check accepts it.
+ollama:
+  base_url: http://127.0.0.1:11434
