@@ -116,6 +116,16 @@ def test_lexical_match_stems_and_reads_the_path():
     assert _names(out.dropped) == ["other"]
 
 
+def test_graph_hits_without_text_go_last():
+    # rerank() never scores a text-less hit, so it must not take a slot from
+    # one it could score, however strong its path match or activation.
+    hits = [_seed("s", 0.9), _graph("compaction-notes", 900.0), _graph("plain", 1.0), _graph("other", 2.0)]
+    texts = {"plain.md::chunk_00": "body one", "other.md::chunk_00": "body two"}
+    out = select_rerank_pool(hits, n_seeds=1, pool=3, query="compaction", texts=texts)
+    assert _names(out.kept) == ["s", "other", "plain"]
+    assert _names(out.dropped) == ["compaction-notes"]
+
+
 def test_lexical_scores_weight_rare_terms_and_handle_empty_query():
     from alfred.embed.reranker import lexical_scores
 

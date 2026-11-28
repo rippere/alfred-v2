@@ -116,7 +116,9 @@ def select_rerank_pool(
     added by graph spreading activation. The seeds (at most top_k) are always
     kept. Graph hits compete for the remaining slots, ordered by a BM25 match
     of the query against their text and path (``lexical_scores``), then by
-    activation, then by arrival, so the selection is deterministic.
+    activation, then by arrival, so the selection is deterministic. Graph
+    hits with no text go last: rerank() cannot score them, so a slot spent
+    on one would be a slot taken from a candidate it could score.
 
     Why lexical and not activation: over 16 test queries on the main vault,
     the cross-encoder's winners among graph hits sat as deep as rank ~470 of
@@ -136,7 +138,10 @@ def select_rerank_pool(
     texts = texts or {}
     docs = [f"{texts.get(h.chunk_id, '')} {h.rel_path.replace('/', ' ').replace('-', ' ')}" for h in graph]
     lex = lexical_scores(query, docs)
-    order = sorted(range(len(graph)), key=lambda i: (-lex[i], -graph[i].score, i))
+    order = sorted(
+        range(len(graph)),
+        key=lambda i: (not texts.get(graph[i].chunk_id), -lex[i], -graph[i].score, i),
+    )
     return RerankPool(
         kept=seeds + [graph[i] for i in order[:room]],
         dropped=[graph[i] for i in order[room:]],
@@ -184,7 +189,8 @@ def rerank(query: str, hits: list[SearchHit], texts: dict[str, str], top_n: int)
     for start in range(0, len(passages), _RERANK_BATCH):
         batch = passages[start:start + _RERANK_BATCH]
         reranked.extend(ranker.rerank(RerankRequest(query=query, passages=batch)))
-    # Ties broken by original position, so the order never depends on batching.
+    # Ties broken by position in ``hits`` (for the engine, the post-cap pool
+    # order), so equal scores always come out in the same order.
     reranked.sort(key=lambda r: (-r["score"], r["id"]))
 
     # Build reranked list using returned scores

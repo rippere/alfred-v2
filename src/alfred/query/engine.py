@@ -368,11 +368,12 @@ class QueryEngine:
         """
         from alfred.embed.reranker import select_rerank_pool
 
-        pool = select_rerank_pool(hits, n_seeds, self.cfg.rerank_pool, query=text, texts=texts)
+        cap = self.cfg.rerank_pool  # read once: the logged cap is the applied cap
+        pool = select_rerank_pool(hits, n_seeds, cap, query=text, texts=texts)
         kept_chars = sum(len(texts.get(h.chunk_id, "")) for h in pool.kept)
         dropped_chars = sum(len(texts.get(h.chunk_id, "")) for h in pool.dropped)
         stats = {
-            "cap": int(self.cfg.rerank_pool or 0),
+            "cap": int(cap or 0),
             "in": len(hits),
             "seeds": min(n_seeds, len(hits)),
             "kept": len(pool.kept),
