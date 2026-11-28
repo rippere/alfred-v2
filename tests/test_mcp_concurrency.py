@@ -466,3 +466,142 @@ def test_record_access_saves_never_overlap(cfg, monkeypatch):
 
     assert in_save["peak"] == 1, f"{in_save['peak']} saves of one StateStore overlapped"
     assert all(f"n{i}.md" in store.state.memory for i in range(4))
+
+
+def _hold_state_flock(cfg):
+    """Take the cross-process state flock the way a daemon mid-write would."""
+    import fcntl
+    import os
+
+    lock_path = Path(cfg.state_path).with_name(Path(cfg.state_path).name + ".lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+
+    def release() -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+    return release
+
+
+def test_feedback_stuck_on_flock_never_blocks_a_query_save(cfg, monkeypatch):
+    """CONC4-REG-1: a feedback save stuck behind another process's flock must
+    not hold the engine's state lock past QUERY_SAVE_TIMEOUT_S.
+
+    vault_feedback writes under the engine's _state_lock. An unbounded save
+    there blocked the Ebbinghaus read and _record_access_and_save (and the
+    query slot with them) for as long as the daemon held the flock.
+    """
+    import json
+
+    from alfred.query import engine as engmod
+
+    monkeypatch.setattr(engmod, "QUERY_SAVE_TIMEOUT_S", 0.5)
+    engine = QueryEngine(cfg)
+    hit = [SearchHit(chunk_id="notes/alpha.md::chunk_00", rel_path="notes/alpha.md", score=1.0)]
+    engine._record_access_and_save(hit)  # access_count 1 on disk
+
+    from alfred.store.state import StateStore
+
+    deps = ToolDeps(cfg=cfg, state_store=StateStore(cfg.state_path), engine=engine)
+    mcp = build_vault_server(deps, enable_tasks=False)
+    (feedback,) = _tool_fns(mcp, "vault_feedback")
+
+    release = _hold_state_flock(cfg)
+    fb_result: list = []
+    q_done = threading.Event()
+    lock_free = threading.Event()
+    try:
+        fb = threading.Thread(
+            target=lambda: fb_result.append(feedback(path="notes/alpha.md", signal=1)),
+            daemon=True,
+        )
+        fb.start()
+        time.sleep(0.1)  # feedback is now inside the engine lock, at its save
+
+        def query_save() -> None:
+            engine._record_access_and_save(hit)
+            q_done.set()
+
+        def ebbinghaus_read() -> None:
+            with engine._state_lock:
+                lock_free.set()
+
+        threading.Thread(target=query_save, daemon=True).start()
+        threading.Thread(target=ebbinghaus_read, daemon=True).start()
+        # feedback's bound (0.5s) + the query save's own bound (0.5s) + slack
+        assert q_done.wait(3), "query save stayed blocked behind the feedback save"
+        assert lock_free.wait(1), "engine state lock stayed held by the feedback save"
+        fb.join(3)
+        assert not fb.is_alive(), "vault_feedback never returned while the flock was held"
+    finally:
+        release()
+
+    assert fb_result and fb_result[0].get("error") == "state_save_timeout", fb_result
+    assert fb_result[0]["recorded"] is False
+
+    # The timed-out feedback was rolled back, so a client retry cannot double
+    # count it: once the flock is free, the next query save persists the two
+    # query accesses only (1 + 1 timed-out query + 1 = 3), no feedback.
+    engine._record_access_and_save(hit)
+    on_disk = json.loads(Path(cfg.state_path).read_text())["memory"]["notes/alpha.md"]
+    assert on_disk["access_count"] == 3, on_disk
+
+
+def test_feedback_keeps_a_pending_timed_out_query_access(cfg, monkeypatch):
+    """CONC4-REG-2: feedback through the engine's store must not reload it.
+
+    A query save that times out leaves record_access only in memory, for the
+    next save's merge to persist. A leading load() in vault_feedback threw that
+    pending change away.
+    """
+    import json
+
+    from alfred.query import engine as engmod
+
+    monkeypatch.setattr(engmod, "QUERY_SAVE_TIMEOUT_S", 0.3)
+    engine = QueryEngine(cfg)
+    hit_a = [SearchHit(chunk_id="a.md::chunk_00", rel_path="a.md", score=1.0)]
+    hit_b = [SearchHit(chunk_id="b.md::chunk_00", rel_path="b.md", score=1.0)]
+    engine._record_access_and_save(hit_a)  # a.md access_count 1 on disk
+
+    release = _hold_state_flock(cfg)
+    try:
+        engine._record_access_and_save(hit_a)  # times out: count 2 only in memory
+    finally:
+        release()
+
+    from alfred.store.state import StateStore
+
+    mcp = build_vault_server(
+        ToolDeps(cfg=cfg, state_store=StateStore(cfg.state_path), engine=engine), enable_tasks=False
+    )
+    (feedback,) = _tool_fns(mcp, "vault_feedback")
+    result = feedback(path="c.md", signal=1)
+    assert "error" not in result, result
+
+    engine._record_access_and_save(hit_b)  # the next query saves
+    memory = json.loads(Path(cfg.state_path).read_text())["memory"]
+    assert memory["a.md"]["access_count"] == 2, memory["a.md"]
+    assert memory["c.md"]["access_count"] == 1, memory["c.md"]
+
+
+def test_feedback_on_a_separate_store_still_reloads_it(cfg):
+    """Fallback store (engine without state_for_write) keeps its leading load,
+    so a feedback written through a long-lived separate store sees other
+    writers' records instead of saving over them from a stale copy."""
+    from alfred.store.state import StateStore
+
+    shared = StateStore(cfg.state_path)
+    shared.load()
+    other = StateStore(cfg.state_path)
+    other.load()
+    from alfred.core.models import MemoryStrength
+
+    other.state.memory["x.md"] = MemoryStrength(rel_path="x.md", access_count=4, stability=2.0)
+    other.save()
+
+    mcp = build_vault_server(ToolDeps(cfg=cfg, state_store=shared, engine=object()), enable_tasks=False)
+    (feedback,) = _tool_fns(mcp, "vault_feedback")
+    result = feedback(path="x.md", signal=1)
+    assert result["access_count"] == 5, result

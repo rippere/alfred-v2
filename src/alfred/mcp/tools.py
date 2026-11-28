@@ -316,20 +316,40 @@ def vault_feedback_impl(
     path: str,
     signal: int,
     query: str = "",
+    *,
+    reload: bool = True,
+    save_timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Record user feedback (+1/-1) on a retrieved vault record."""
+    """Record user feedback (+1/-1) on a retrieved vault record.
+
+    ``reload=False`` is for the engine's long-lived store (see
+    _feedback_store): a load() there would discard record_access changes whose
+    bounded save timed out, which only the next save's merge persists. The
+    save's three-way merge already pulls in other writers' changes.
+
+    ``save_timeout`` bounds the save. The engine's store is written under the
+    engine's state lock, so an unbounded save stuck behind another process's
+    flock would hold every query's Ebbinghaus step (and the query slot) with
+    it. On timeout the mutation is rolled back, so nothing half-applied
+    reaches disk on a later save and a client retry cannot double count, and
+    a structured ``state_save_timeout`` error is returned.
+    """
+    import copy
     import json
     from datetime import datetime, timezone
 
     from alfred.core.models import MemoryStrength
+    from alfred.store.state import StateSaveTimeout
 
     if signal not in (1, -1):
         return {"error": "signal must be 1 (helpful) or -1 (not helpful)"}
 
-    state_store.load()
+    if reload:
+        state_store.load()
     state = state_store.state
 
     ms = state.memory.get(path)
+    before = copy.copy(ms)
     if ms is None:
         ms = MemoryStrength(rel_path=path)
         state.memory[path] = ms
@@ -339,7 +359,23 @@ def vault_feedback_impl(
     else:
         ms.stability = max(0.1, ms.stability - 0.5)
 
-    state_store.save()
+    try:
+        state_store.save(timeout=save_timeout)
+    except StateSaveTimeout as e:
+        if before is None:
+            state.memory.pop(path, None)
+        else:
+            # In place, so every reference to the record stays live.
+            for name in ("access_count", "last_accessed", "stability"):
+                setattr(ms, name, getattr(before, name))
+        record_failure("mcp.feedback_save_timeout", error=e)
+        return {
+            "error": "state_save_timeout",
+            "detail": f"state.json is locked by another writer; feedback not recorded ({e})",
+            "path": path,
+            "signal": signal,
+            "recorded": False,
+        }
 
     # Append to feedback log
     try:
@@ -372,6 +408,11 @@ def vault_feedback_impl(
 # ---------------------------------------------------------------------------
 
 
+def _shares_engine_store(deps: ToolDeps) -> bool:
+    """True when vault_feedback writes through the engine's own StateStore."""
+    return callable(getattr(deps.engine, "state_for_write", None))
+
+
 def _feedback_store(deps: ToolDeps) -> contextlib.AbstractContextManager[Any]:
     """The StateStore vault_feedback writes through, held for the whole write.
 
@@ -384,9 +425,8 @@ def _feedback_store(deps: ToolDeps) -> contextlib.AbstractContextManager[Any]:
     feedback mutates that one instance under the engine's own state lock.
     ``deps.state_store`` is the fallback for engines without one (stubs).
     """
-    writer = getattr(deps.engine, "state_for_write", None)
-    if callable(writer):
-        return writer()
+    if _shares_engine_store(deps):
+        return deps.engine.state_for_write()
     return contextlib.nullcontext(deps.state_store)
 
 
@@ -490,7 +530,18 @@ def register_tools(mcp: Any, deps: ToolDeps, *, enable_tasks: bool = False) -> l
         # load -> mutate -> save on the shared store must not interleave with
         # another feedback call (each would save over the other's mutation),
         # nor with the engine's record_access + save (see _feedback_store).
+        from alfred.query import engine as engine_mod
+
+        shared = _shares_engine_store(deps)
         with deps.feedback_lock, _feedback_store(deps) as store:
-            return vault_feedback_impl(deps.cfg, store, path, signal, query=query)
+            return vault_feedback_impl(
+                deps.cfg, store, path, signal, query=query,
+                # The engine's store carries pending in-memory changes; a
+                # separate fallback store is only current after a load().
+                reload=not shared,
+                # Same bound as the post-query save: this runs under the
+                # engine's state lock, which every query also takes.
+                save_timeout=engine_mod.QUERY_SAVE_TIMEOUT_S,
+            )
 
     return ["vault_query"] if enable_tasks else []
