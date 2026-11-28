@@ -24,7 +24,7 @@ from alfred.config import AlfredConfig
 from alfred.core.failures import record_failure
 from alfred.query.context import SourceRef, assemble, chunk_preview
 from alfred.query.wiki import WikiFastPath, WikiHit
-from alfred.store.types import SearchHit
+from alfred.store.types import SearchHit, rank_key
 
 if TYPE_CHECKING:
     pass
@@ -302,7 +302,7 @@ class QueryEngine:
             from alfred.query.memory import adjust_scores
             with self._state_lock:
                 adjust_scores(hits, state_store.state)
-            hits.sort(key=lambda h: h.score, reverse=True)
+            hits.sort(key=rank_key, reverse=True)
             t["ebbinghaus"] = time.perf_counter() - t0
 
         # ── Step 8: Context assembly ──────────────────────────────────────────
