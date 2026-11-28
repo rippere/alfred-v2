@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass, field
 
 import structlog
 from alfred.store.types import SearchHit
@@ -45,6 +46,42 @@ def _get_ranker():
     return _ranker
 
 
+@dataclass
+class RerankPool:
+    """Which candidates go to the cross-encoder, and what the cap dropped."""
+
+    kept: list[SearchHit]
+    dropped: list[SearchHit] = field(default_factory=list)
+
+    @property
+    def capped(self) -> bool:
+        return bool(self.dropped)
+
+
+def select_rerank_pool(hits: list[SearchHit], n_seeds: int, pool: int | None) -> RerankPool:
+    """Bound the candidates that reach the reranker to ``pool``.
+
+    ``hits[:n_seeds]`` are the vector-search hits; everything after them was
+    added by graph spreading activation. The two scores are on different
+    scales (cosine similarity vs summed activation), so they are not ranked
+    against each other: the seeds (at most top_k) are always kept, and the
+    remaining slots go to graph hits by activation, highest first. Graph hits
+    that make the cut are scored by the cross-encoder like any other and can
+    take any final slot. Ties keep their original order (stable sort), so the
+    selection is deterministic.
+
+    ``pool`` of 0 or None disables the cap. A pool smaller than the seed count
+    still keeps every seed: the cap only ever trims graph hits.
+    """
+    if not pool or pool <= 0 or len(hits) <= pool:
+        return RerankPool(kept=list(hits))
+    n_seeds = max(0, min(n_seeds, len(hits)))
+    seeds, graph = hits[:n_seeds], hits[n_seeds:]
+    room = max(0, pool - len(seeds))
+    ranked = sorted(graph, key=lambda h: h.score, reverse=True)
+    return RerankPool(kept=seeds + ranked[:room], dropped=ranked[room:])
+
+
 def rerank(query: str, hits: list[SearchHit], texts: dict[str, str], top_n: int) -> list[SearchHit]:
     """Rerank hits using FlashRank cross-encoder. Returns top_n hits in new order.
 
@@ -72,14 +109,20 @@ def rerank(query: str, hits: list[SearchHit], texts: dict[str, str], top_n: int)
     if not passages:
         return hits
 
-    # Score in small batches: graph expansion hands us ~150-200 passages, and a
-    # single ONNX batch padded to 512 tokens peaks at 1.5-2+ GB transient. Each
-    # (query, passage) score is independent, so batching is result-identical.
+    # Score in small batches: graph expansion can hand us hundreds of passages,
+    # and a single ONNX batch padded to 512 tokens peaks at 1.5-2+ GB transient.
+    # FlashRank pads each batch to its longest passage, so in arrival order one
+    # long passage (about a fifth of them hit the 512-token truncation) pads
+    # all 15 neighbours to 512 too. Batching by length keeps short passages
+    # together. Each (query, passage) score is independent of its batch, so
+    # neither the batching nor its order changes the scores.
+    by_length = sorted(passages, key=lambda p: len(p["text"]))
     reranked = []
-    for start in range(0, len(passages), _RERANK_BATCH):
-        batch = passages[start:start + _RERANK_BATCH]
+    for start in range(0, len(by_length), _RERANK_BATCH):
+        batch = by_length[start:start + _RERANK_BATCH]
         reranked.extend(ranker.rerank(RerankRequest(query=query, passages=batch)))
-    reranked.sort(key=lambda r: r["score"], reverse=True)
+    # Ties broken by original position, so the order never depends on batching.
+    reranked.sort(key=lambda r: (-r["score"], r["id"]))
 
     # Build reranked list using returned scores
     idx_to_hit = {i: hits[i] for i in has_text}

@@ -31,6 +31,7 @@ _CONSUMED_KEYS: frozenset[tuple[str, ...]] = frozenset({
     ("query", "top_k"),
     ("query", "hopfield_beta"),
     ("query", "bm25_only"),
+    ("query", "rerank_pool"),
     ("janitor", "sweep_interval_s"),
     ("janitor", "deep_interval_h"),
     ("janitor", "max_bytes_per_call"),
@@ -47,6 +48,20 @@ _CONSUMED_KEYS: frozenset[tuple[str, ...]] = frozenset({
     ("api_budget", "max_calls_per_day"),
     ("api_budget", "warn_at_calls"),
 })
+
+
+# Default for query.rerank_pool, chosen by the cap sweep in PR "perf: cap the
+# reranker's candidate pool" (overlap@8 against an uncapped pool on the main vault).
+RERANK_POOL_DEFAULT = 150
+
+
+def _parse_rerank_pool(value) -> int | None:
+    """query.rerank_pool: a positive int caps the pool; 0, null or false disables it."""
+    if value is None or value is False:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"query.rerank_pool must be a non-negative integer or null, got {value!r}")
+    return value or None
 
 
 def _deep_merge(base: dict, override: dict) -> dict:
@@ -178,6 +193,12 @@ class AlfredConfig:
     hopfield_beta: float = 2.0
     graph_hops: int = 2
     graph_decay: float = 0.5
+    # Most candidates the FlashRank cross-encoder scores per query. Rerank cost
+    # is linear in passages and dominated vault_query latency: two-hop graph
+    # expansion fed it a median of ~370 passages and up to ~1950. The vector
+    # seeds are always kept; graph hits compete for the remaining slots by
+    # activation. 0 or None scores every candidate (the pre-cap behaviour).
+    rerank_pool: int | None = RERANK_POOL_DEFAULT
     # DEPRECATED / UNSUPPORTED: bm25_only enables a lightweight query mode that
     # skips Milvus/Ollama entirely and searches only the stored BM25 corpus at
     # bm25_path. That corpus is a frozen, point-in-time snapshot — it is built
@@ -279,6 +300,8 @@ class AlfredConfig:
             cfg.default_top_k = q.get("top_k", cfg.default_top_k)
             cfg.hopfield_beta = q.get("hopfield_beta", cfg.hopfield_beta)
             cfg.bm25_only = q.get("bm25_only", cfg.bm25_only)
+            if "rerank_pool" in q:
+                cfg.rerank_pool = _parse_rerank_pool(q["rerank_pool"])
 
         # Janitor
         if j := raw.get("janitor"):
