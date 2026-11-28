@@ -605,3 +605,45 @@ def test_feedback_on_a_separate_store_still_reloads_it(cfg):
     (feedback,) = _tool_fns(mcp, "vault_feedback")
     result = feedback(path="x.md", signal=1)
     assert result["access_count"] == 5, result
+
+
+def test_feedback_on_the_engine_store_keeps_another_writers_record(cfg):
+    """A586744-1: feedback through the engine's long-lived store must not save a
+    stale copy of the record over another process's newer one.
+
+    The engine store is loaded once and only refreshed by its own saves. With
+    no reload, feedback bumped the engine's stale record (count 1) and the
+    three-way merge let that "mine changed" copy replace the other writer's
+    record (count 4) wholesale, so disk ended at 2 instead of 5.
+    """
+    import json
+
+    from alfred.store.state import StateStore
+
+    engine = QueryEngine(cfg)
+    hit = [SearchHit(chunk_id="x.md::chunk_00", rel_path="x.md", score=1.0)]
+    engine._record_access_and_save(hit)  # engine store: x.md count 1, in sync with disk
+
+    # Another process (alfred-vault stdio, alfred-mcp-http, the CLI) records 3 accesses.
+    other = StateStore(cfg.state_path)
+    other.load()
+    for _ in range(3):
+        other.state.memory["x.md"].update()
+    other.save()
+    assert json.loads(Path(cfg.state_path).read_text())["memory"]["x.md"]["access_count"] == 4
+
+    mcp = build_vault_server(
+        ToolDeps(cfg=cfg, state_store=StateStore(cfg.state_path), engine=engine), enable_tasks=False
+    )
+    (feedback,) = _tool_fns(mcp, "vault_feedback")
+    result = feedback(path="x.md", signal=1)
+    assert result.get("access_count") == 5, result
+
+    on_disk = json.loads(Path(cfg.state_path).read_text())["memory"]["x.md"]
+    assert on_disk["access_count"] == 5, on_disk
+    assert on_disk["stability"] == pytest.approx(result["stability"], abs=1e-3)
+
+    # The engine's own copy is current too, so its next query save keeps it.
+    engine._record_access_and_save(hit)
+    on_disk = json.loads(Path(cfg.state_path).read_text())["memory"]["x.md"]
+    assert on_disk["access_count"] == 6, on_disk
