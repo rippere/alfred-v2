@@ -50,9 +50,12 @@ _CONSUMED_KEYS: frozenset[tuple[str, ...]] = frozenset({
 })
 
 
-# Default for query.rerank_pool, chosen by the cap sweep in PR "perf: cap the
-# reranker's candidate pool" (overlap@8 against an uncapped pool on the main vault).
-RERANK_POOL_DEFAULT = 150
+# Default for query.rerank_pool. Swept 50/75/100/150/200 against an uncapped
+# pool on 16 main-vault queries: 75 is the smallest that kept mean overlap@8
+# >= 7/8 with no query below 6/8 (7.56 mean, 6 min, and every top-8 hit the
+# cross-encoder scored >= 0.1 kept); 50 let one query fall to 1/8. Rerank p50
+# 8.8 s -> 2.2 s, max 77 s -> 3.9 s on that sweep.
+RERANK_POOL_DEFAULT = 75
 
 
 def _parse_rerank_pool(value) -> int | None:
@@ -197,7 +200,8 @@ class AlfredConfig:
     # is linear in passages and dominated vault_query latency: two-hop graph
     # expansion fed it a median of ~370 passages and up to ~1950. The vector
     # seeds are always kept; graph hits compete for the remaining slots by
-    # activation. 0 or None scores every candidate (the pre-cap behaviour).
+    # BM25 match to the query, then activation. 0 or None scores every
+    # candidate (the pre-cap behaviour).
     rerank_pool: int | None = RERANK_POOL_DEFAULT
     # DEPRECATED / UNSUPPORTED: bm25_only enables a lightweight query mode that
     # skips Milvus/Ollama entirely and searches only the stored BM25 corpus at

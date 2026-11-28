@@ -361,13 +361,14 @@ class QueryEngine:
 
         Rerank cost is linear in passages, and two-hop graph expansion can hand
         it hundreds to thousands of them. Seeds are always kept and graph hits
-        compete for the rest by activation (see select_rerank_pool). Anything
+        compete for the rest by lexical match to the query, then activation
+        (see select_rerank_pool). Anything
         dropped is counted, in passages and chars, in the returned stats and
         logged, so a capped pool is never a silent truncation.
         """
         from alfred.embed.reranker import select_rerank_pool
 
-        pool = select_rerank_pool(hits, n_seeds, self.cfg.rerank_pool)
+        pool = select_rerank_pool(hits, n_seeds, self.cfg.rerank_pool, query=text, texts=texts)
         kept_chars = sum(len(texts.get(h.chunk_id, "")) for h in pool.kept)
         dropped_chars = sum(len(texts.get(h.chunk_id, "")) for h in pool.dropped)
         stats = {

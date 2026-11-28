@@ -1,4 +1,4 @@
-"""The rerank candidate-pool cap (query.rerank_pool) and length-bucketed batching.
+"""The rerank candidate-pool cap (query.rerank_pool) and unpadded scoring.
 
 Two-hop graph expansion fed FlashRank a median of ~370 passages and up to
 ~1950 per query, and rerank cost is linear in passages, so vault_query sat at
@@ -92,6 +92,38 @@ def test_no_graph_hits_means_nothing_to_drop():
     hits = [_seed(f"s{i}", 0.5) for i in range(8)]
     out = select_rerank_pool(hits, n_seeds=8, pool=4)
     assert out.kept == hits and out.dropped == []
+
+
+def test_graph_hits_ordered_by_lexical_match_before_activation():
+    hits = [_seed("s", 0.9), _graph("loud", 900.0), _graph("match", 2.0), _graph("quiet", 1.0)]
+    texts = {"loud.md::chunk_00": "unrelated gardening notes",
+             "match.md::chunk_00": "how lancedb compaction rewrites fragments",
+             "quiet.md::chunk_00": "more unrelated text"}
+    out = select_rerank_pool(hits, n_seeds=1, pool=2, query="lancedb compaction", texts=texts)
+    assert _names(out.kept) == ["s", "match"]
+    # No lexical signal among the rest: activation breaks the tie.
+    assert _names(out.dropped) == ["loud", "quiet"]
+
+
+def test_lexical_match_stems_and_reads_the_path():
+    hits = [_seed("s", 0.9), _graph("other", 50.0),
+            _graph("notes/compacting-tables", 1.0), _graph("x", 1.0)]
+    texts = {"other.md::chunk_00": "nothing relevant",
+             "notes/compacting-tables.md::chunk_00": "body without the term",
+             "x.md::chunk_00": "we compacted it yesterday"}
+    out = select_rerank_pool(hits, n_seeds=1, pool=3, query="compaction", texts=texts)
+    assert sorted(_names(out.kept)[1:]) == ["notes/compacting-tables", "x"]
+    assert _names(out.dropped) == ["other"]
+
+
+def test_lexical_scores_weight_rare_terms_and_handle_empty_query():
+    from alfred.embed.reranker import lexical_scores
+
+    docs = ["common rare", "common", "common", "common"]
+    rare_doc, plain_doc = lexical_scores("common rare", docs)[:2]
+    assert rare_doc > plain_doc > 0
+    assert lexical_scores("the of and", docs) == [0.0] * 4
+    assert lexical_scores("anything", []) == []
 
 
 # ── engine wiring: what reaches rerank, and the dropped report ───────────────
@@ -233,17 +265,21 @@ def test_config_rerank_pool_is_a_consumed_key(tmp_path):
     assert not [e for e in logs if "unused" in e["event"] or "unknown" in e["event"]]
 
 
-# ── length-bucketed batching is result-identical ─────────────────────────────
+# ── scores are independent of the rest of the pool ──────────────────────────
 
-class _LengthAwareRanker:
-    """Scores depend only on each passage's own text, like a cross-encoder."""
+class _PaddingSensitiveRanker:
+    """Mimics the measured FlashRank behaviour: a passage's score shifts with
+    the longest passage in its batch (padding). Only an unpadded, one-passage
+    call returns its true score."""
 
     def __init__(self):
-        self.batches: list[list[int]] = []
+        self.batch_sizes: list[int] = []
 
     def rerank(self, request):
-        self.batches.append([len(p["text"]) for p in request.passages])
-        return [{"id": p["id"], "score": float(hash(p["text"]) % 1000)} for p in request.passages]
+        self.batch_sizes.append(len(request.passages))
+        longest = max(len(p["text"]) for p in request.passages)
+        return [{"id": p["id"], "score": float(len(p["text"]) % 97) + 0.01 * (longest - len(p["text"]))}
+                for p in request.passages]
 
 
 @pytest.fixture
@@ -253,19 +289,31 @@ def fake_flashrank(monkeypatch):
     monkeypatch.setitem(sys.modules, "flashrank", mod)
 
 
-def test_length_bucketed_batches_score_identically_to_arrival_order(fake_flashrank, monkeypatch):
-    ranker = _LengthAwareRanker()
+def test_each_passage_scored_alone_so_pool_composition_cannot_shift_scores(fake_flashrank, monkeypatch):
+    ranker = _PaddingSensitiveRanker()
     monkeypatch.setattr(reranker, "_get_ranker", lambda: ranker)
-    lengths = [(i * 37) % 200 + 1 for i in range(50)]  # > 3 batches, shuffled lengths
-    hits = [_graph(f"p{i}", 1.0) for i in range(50)]
-    texts = {h.chunk_id: chr(97 + i % 26) * n for i, (h, n) in enumerate(zip(hits, lengths))}
+    lengths = [(i * 37) % 200 + 1 for i in range(40)]
+    hits = [_graph(f"p{i}", 1.0) for i in range(40)]
+    texts = {h.chunk_id: "x" * n for h, n in zip(hits, lengths)}
 
-    out = reranker.rerank("q", [SearchHit(**vars(h)) for h in hits], texts, top_n=50)
+    full = reranker.rerank("q", [SearchHit(**vars(h)) for h in hits], texts, top_n=40)
+    assert set(ranker.batch_sizes) == {1}, "passages must not share a padded batch"
+    true_score = {h.rel_path: float(n % 97) for h, n in zip(hits, lengths)}
+    assert all(h.rerank_score == true_score[h.rel_path] for h in full)
 
-    # Expected: each passage's own score, ties by original position.
-    expected = sorted(range(50), key=lambda i: (-(hash(texts[hits[i].chunk_id]) % 1000), i))
-    assert [h.rel_path for h in out] == [hits[i].rel_path for i in expected]
-    for batch in ranker.batches:
-        assert batch == sorted(batch)
-    flat = [n for b in ranker.batches for n in b]
-    assert flat == sorted(lengths), "batches must be cut from the length-sorted passages"
+    # The same passage scores the same in a much smaller pool.
+    subset = [SearchHit(**vars(h)) for h in hits[:5]]
+    small = reranker.rerank("q", subset, texts, top_n=5)
+    assert {h.rel_path: h.rerank_score for h in small} == {h.rel_path: true_score[h.rel_path] for h in hits[:5]}
+
+
+def test_rerank_ties_break_by_original_position(fake_flashrank, monkeypatch):
+    class _Flat:
+        def rerank(self, request):
+            return [{"id": p["id"], "score": 1.0} for p in request.passages]
+
+    monkeypatch.setattr(reranker, "_get_ranker", lambda: _Flat())
+    hits = [_graph(f"p{i}", 1.0) for i in range(5)]
+    texts = {h.chunk_id: "t" * (5 - i) for i, h in enumerate(hits)}
+    out = reranker.rerank("q", hits, texts, top_n=5)
+    assert _names(out) == ["p0", "p1", "p2", "p3", "p4"]
