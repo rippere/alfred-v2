@@ -201,8 +201,13 @@ def test_real_config_loads_with_expected_effective_values(config_name):
     assert cfg.ollama_llm_model == QWEN_MODEL
     assert cfg.ollama_embed_model == "nomic-embed-text"
     # Every vault — main and employment included — must stay on the loopback
-    # Ollama. Their data never goes to the Spark or any cloud endpoint.
-    assert cfg.ollama_base_url == "http://localhost:11434"
+    # Ollama. Their data never goes to the Spark or any cloud endpoint. The
+    # employment vault pins the loopback IP literal explicitly (not inherited),
+    # which is what the meta server's local_only check requires.
+    if config_name == "config-employment.yaml":
+        assert cfg.ollama_base_url == "http://127.0.0.1:11434"
+    else:
+        assert cfg.ollama_base_url == "http://localhost:11434"
     # No cloud model fields: synthesis and every daemon call use ollama_llm_model.
     assert not hasattr(cfg, "anthropic_model")
     assert not hasattr(cfg, "openrouter_model")

@@ -6,14 +6,17 @@ hybrid search).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import threading
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
@@ -27,6 +30,41 @@ if TYPE_CHECKING:
     pass
 
 log = structlog.get_logger()
+
+# Bound on the post-query state save. Without one, a save stuck behind another
+# process's flock (a daemon mid-write) holds the query, and the MCP slot with
+# it, indefinitely. On timeout the hits are still returned and the failure is
+# counted; state.json keeps its previous contents (StateStore.save contract).
+QUERY_SAVE_TIMEOUT_S = float(os.environ.get("ALFRED_QUERY_SAVE_TIMEOUT_S", "60"))
+
+
+class QueryStageError(RuntimeError):
+    """A retrieval stage (embed, search) failed. ``stage`` names which one."""
+
+    def __init__(self, stage: str, cause: BaseException) -> None:
+        super().__init__(f"{stage} failed: {cause}")
+        self.stage = stage
+        self.cause = cause
+
+
+def _synthesis_unavailable_type():
+    from alfred.core.local_llm import LocalLLMUnavailable
+
+    return LocalLLMUnavailable
+
+
+class SynthesisUnavailable(RuntimeError):
+    """Synthesis failed after retrieval succeeded. ``result`` carries the hits.
+
+    Raised from QueryEngine.query() in place of the LocalLLMUnavailable that
+    caused it (kept as ``__cause__``), so callers that can use sources without
+    an answer (the MCP tools) don't lose the retrieval work, while callers that
+    treat any exception as failure (the CLI) behave as before.
+    """
+
+    def __init__(self, message: str, result: "QueryResult") -> None:
+        super().__init__(message)
+        self.result = result
 
 
 @dataclass
@@ -64,55 +102,109 @@ class QueryEngine:
         self._graph = None
         self._wiki = WikiFastPath(cfg.vault_path, cfg.wiki_dir)
         self._state_store = None
+        # MCP tools run engine.query() in worker threads, so the lazy getters
+        # below can race: two first calls would each open a store or load a
+        # graph. Double-checked under one re-entrant lock (re-entrant because
+        # _hopfield_refine calls _get_milvus). Each attribute is published only
+        # once fully built, so the lock-free fast path never sees a half-loaded
+        # object. No daemon constructs a QueryEngine, so this is MCP/CLI-only.
+        self._init_lock = threading.RLock()
+        # Serializes the shared state between queries: the Ebbinghaus read and
+        # the record_access + save write-back both touch _state_store.state.
+        self._state_lock = threading.Lock()
 
     def _get_milvus(self):
         """Return the active vector store (LanceDB or Milvus) — named _get_milvus for back-compat."""
         if self._store is None:
-            if self.cfg.vector_store == "lancedb":
-                from alfred.store.lancedb_store import LanceDBStore
-                self._store = LanceDBStore(
-                    uri=self.cfg.lancedb_uri,
-                    collection=self.cfg.milvus_collection,
-                    dims=self.cfg.embed_dims,
-                )
-            else:
-                from alfred.store.milvus import MilvusStore
-                self._store = MilvusStore(
-                    uri=self.cfg.milvus_uri,
-                    embed_dims=self.cfg.embed_dims,
-                    collection=self.cfg.milvus_collection,
-                )
+            with self._init_lock:
+                if self._store is None:
+                    if self.cfg.vector_store == "lancedb":
+                        from alfred.store.lancedb_store import LanceDBStore
+                        store = LanceDBStore(
+                            uri=self.cfg.lancedb_uri,
+                            collection=self.cfg.milvus_collection,
+                            dims=self.cfg.embed_dims,
+                        )
+                    else:
+                        from alfred.store.milvus import MilvusStore
+                        store = MilvusStore(
+                            uri=self.cfg.milvus_uri,
+                            embed_dims=self.cfg.embed_dims,
+                            collection=self.cfg.milvus_collection,
+                        )
+                    self._store = store
         return self._store
 
     def _get_bm25(self):
         if self._bm25 is None:
-            from alfred.store.bm25 import BM25Store
-            store = BM25Store(self.cfg.bm25_path)
-            if not store.load():
-                raise RuntimeError(
-                    f"BM25 index not found at {self.cfg.bm25_path}. "
-                    "Build it from the vault corpus with BM25Store.fit_and_store() + save() "
-                    "(see src/alfred/store/bm25.py), or copy bm25.pkl from an existing "
-                    "deployment's data dir."
-                )
-            self._bm25 = store
+            with self._init_lock:
+                if self._bm25 is None:
+                    from alfred.store.bm25 import BM25Store
+                    store = BM25Store(self.cfg.bm25_path)
+                    if not store.load():
+                        raise RuntimeError(
+                            f"BM25 index not found at {self.cfg.bm25_path}. "
+                            "Build it from the vault corpus with BM25Store.fit_and_store() + save() "
+                            "(see src/alfred/store/bm25.py), or copy bm25.pkl from an existing "
+                            "deployment's data dir."
+                        )
+                    self._bm25 = store
         return self._bm25
 
     def _get_embedder(self):
         if self._embedder is None:
-            import httpx
-            self._embedder = _SyncEmbedder(
-                url=f"{self.cfg.ollama_base_url}/api/embeddings",
-                model=self.cfg.ollama_embed_model,
-            )
+            with self._init_lock:
+                if self._embedder is None:
+                    self._embedder = _SyncEmbedder(
+                        url=f"{self.cfg.ollama_base_url}/api/embeddings",
+                        model=self.cfg.ollama_embed_model,
+                    )
         return self._embedder
 
     def _get_state(self):
         if self._state_store is None:
-            from alfred.store.state import StateStore
-            self._state_store = StateStore(self.cfg.state_path)
-            self._state_store.load()
+            with self._init_lock:
+                if self._state_store is None:
+                    from alfred.store.state import StateStore
+                    store = StateStore(self.cfg.state_path)
+                    store.load()
+                    self._state_store = store  # publish only after load()
         return self._state_store
+
+    @contextlib.contextmanager
+    def state_for_write(self) -> Iterator[Any]:
+        """Yield this engine's StateStore, held under the engine's state lock.
+
+        In-process writers of memory state (MCP vault_feedback) go through
+        here so they share one StateStore instance and one lock with
+        record_access + save. A second StateStore in the same process keeps a
+        copy of each record that goes stale after the other's write, and the
+        three-way merge then lets the stale copy overwrite it on disk.
+        """
+        store = self._get_state()
+        with self._state_lock:
+            yield store
+
+    def _get_graph(self):
+        if self._graph is None:
+            with self._init_lock:
+                if self._graph is None:
+                    from alfred.store.graph import GraphStore
+                    graph = GraphStore(self.cfg.graph_path)
+                    graph.load()
+                    self._graph = graph  # publish only after load()
+        return self._graph
+
+    def _get_hopfield(self):
+        if self._hopfield is None:
+            with self._init_lock:
+                if self._hopfield is None:
+                    from alfred.embed.hopfield import HopfieldRefiner
+                    self._hopfield = HopfieldRefiner(
+                        iterations=self.cfg.hopfield_iterations,
+                        beta=self.cfg.hopfield_beta,
+                    )
+        return self._hopfield
 
     def query(self, text: str, opts: QueryOptions | None = None) -> QueryResult:
         if opts is None:
@@ -142,7 +234,10 @@ class QueryEngine:
 
         # ── Step 1: Embed query ────────────────────────────────────────────────
         t0 = time.perf_counter()
-        dense_vec = self._get_embedder().embed(text)
+        try:
+            dense_vec = self._get_embedder().embed(text)
+        except Exception as e:
+            raise QueryStageError("embed", e) from e
         t["embed"] = time.perf_counter() - t0
 
         # ── Step 2: BM25 sparse vector (legacy Milvus backend only) ──────────
@@ -164,12 +259,15 @@ class QueryEngine:
 
         # ── Step 4: Vector search (dense-only on LanceDB; hybrid on legacy Milvus) ─
         t0 = time.perf_counter()
-        hits = self._get_milvus().search(
-            dense_vec=dense_vec,
-            sparse_vec=sparse_vec,
-            top_k=opts.top_k,
-            include_inbox=opts.include_inbox,
-        )
+        try:
+            hits = self._get_milvus().search(
+                dense_vec=dense_vec,
+                sparse_vec=sparse_vec,
+                top_k=opts.top_k,
+                include_inbox=opts.include_inbox,
+            )
+        except Exception as e:
+            raise QueryStageError("search", e) from e
         t["search"] = time.perf_counter() - t0
 
         # ── Step 5: Graph spreading activation (optional) ─────────────────────
@@ -196,7 +294,8 @@ class QueryEngine:
             t0 = time.perf_counter()
             state_store = self._get_state()
             from alfred.query.memory import adjust_scores
-            adjust_scores(hits, state_store.state)
+            with self._state_lock:
+                adjust_scores(hits, state_store.state)
             hits.sort(key=lambda h: h.score, reverse=True)
             t["ebbinghaus"] = time.perf_counter() - t0
 
@@ -214,20 +313,25 @@ class QueryEngine:
         if opts.include_synthesis and context:
             t0 = time.perf_counter()
             from alfred.query.synth import synthesize
-            answer, backend, model = synthesize(
-                query=text,
-                context=context,
-                ollama_base_url=self.cfg.ollama_base_url,
-                ollama_model=self.cfg.ollama_llm_model,
-            )
+            try:
+                answer, backend, model = synthesize(
+                    query=text,
+                    context=context,
+                    ollama_base_url=self.cfg.ollama_base_url,
+                    ollama_model=self.cfg.ollama_llm_model,
+                )
+            except _synthesis_unavailable_type() as e:
+                t["synth"] = time.perf_counter() - t0
+                partial = QueryResult(
+                    query=text, wiki_hit=wiki_hit, hits=hits, sources=sources,
+                    context=context, elapsed=t,
+                )
+                raise SynthesisUnavailable(str(e), partial) from e
             t["synth"] = time.perf_counter() - t0
 
-        # Record memory access asynchronously
+        # Record memory access, then persist it with a bounded save.
         if opts.use_ebbinghaus and hits:
-            from alfred.query.memory import record_access
-            state_store = self._get_state()
-            record_access(hits, state_store.state)
-            state_store.save()
+            self._record_access_and_save(hits)
 
         result = QueryResult(
             query=text,
@@ -242,6 +346,25 @@ class QueryEngine:
         )
         self._log_query(result)
         return result
+
+    def _record_access_and_save(self, hits: list[SearchHit]) -> None:
+        """record_access + save, serialized per engine and bounded in time.
+
+        Concurrent unlocked sync saves of one StateStore interleave their
+        snapshot/fold steps (StateStore.save has no in-process lock), so they
+        are serialized here. A save that misses its deadline leaves state.json
+        untouched; the hits are still returned and the miss is counted.
+        """
+        from alfred.query.memory import record_access
+        from alfred.store.state import StateSaveTimeout
+
+        state_store = self._get_state()
+        with self._state_lock:
+            record_access(hits, state_store.state)
+            try:
+                state_store.save(timeout=QUERY_SAVE_TIMEOUT_S)
+            except StateSaveTimeout as e:
+                record_failure("query.state_save_timeout", error=e)
 
     def _log_query(self, result: QueryResult) -> None:
         try:
@@ -347,14 +470,8 @@ class QueryEngine:
         """First-pass retrieval → Hopfield refinement → return refined vector."""
         try:
             import numpy as np
-            from alfred.embed.hopfield import HopfieldRefiner
 
-            if self._hopfield is None:
-                self._hopfield = HopfieldRefiner(
-                    iterations=self.cfg.hopfield_iterations,
-                    beta=self.cfg.hopfield_beta,
-                )
-
+            hopfield = self._get_hopfield()
             store = self._get_milvus()
             limit = min(100, store.count())
             if limit == 0:
@@ -396,7 +513,7 @@ class QueryEngine:
                     return dense_vec
                 raw_embs = np.array([r["entity"]["embedding"] for r in candidates[0]], dtype=np.float32)
 
-            refined = self._hopfield.refine(np.array(dense_vec, dtype=np.float32), raw_embs)
+            refined = hopfield.refine(np.array(dense_vec, dtype=np.float32), raw_embs)
             return refined.tolist()
         except Exception as e:
             log.warning("engine.hopfield_skip", error=str(e))
@@ -405,16 +522,13 @@ class QueryEngine:
     def _spread_activate(self, hits: list[SearchHit], top_k: int) -> list[SearchHit]:
         """Spread activation through NetworkX graph to surface associated nodes."""
         try:
-            if self._graph is None:
-                from alfred.store.graph import GraphStore
-                self._graph = GraphStore(self.cfg.graph_path)
-                self._graph.load()
+            graph = self._get_graph()
 
-            if self._graph.is_empty():
+            if graph.is_empty():
                 return hits
 
             seed_paths = [h.rel_path for h in hits]
-            activated = self._graph.spreading_activation(
+            activated = graph.spreading_activation(
                 seed_paths,
                 hops=self.cfg.graph_hops,
                 decay=self.cfg.graph_decay,

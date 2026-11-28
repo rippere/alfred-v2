@@ -13,7 +13,10 @@ class SearchHit:
     score: float
     record_type: str = ""
     name: str = ""
-    rerank_score: float = 0.0
+    # None = never scored by the cross-encoder (no text, graph-activated, or
+    # rerank skipped). A real score can be 0.0, so 0.0 must not double as
+    # "unscored": display code falls back to ``score`` only on None.
+    rerank_score: float | None = None
 
 
 def representative_chunks(
