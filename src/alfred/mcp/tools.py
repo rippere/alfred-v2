@@ -30,7 +30,15 @@ every guard here is a ``threading`` primitive and none is held across an await:
   within ``QUERY_GATE_TIMEOUT_S`` gets a structured ``busy`` error.
 - Read-only tools (status, api_cost, entity_lookup) load a throwaway
   StateStore per call, so they never mutate the store vault_feedback writes.
-- vault_feedback holds a per-ToolDeps lock across load -> mutate -> save.
+- vault_feedback holds a per-ToolDeps lock across load -> mutate -> save, and
+  writes through the query engine's own StateStore under the engine's state
+  lock (see ``_feedback_store``), so feedback and a query's record_access never
+  hold two copies of one record in one process.
+- A vault_query whose caller was cancelled while it queued at the gate gives
+  its slot straight back instead of running the whole query for nobody.
+- Async callers wait for a slot on the event loop (``acquire_slot_async``), not
+  in a worker thread: a parked thread holds one of anyio's 40 default limiter
+  tokens, and enough parked waiters leave the slot holder no thread to run on.
 """
 from __future__ import annotations
 
@@ -83,12 +91,54 @@ def query_slot(timeout: float | None = None) -> Iterator[bool]:
             gate.release()
 
 
+#: How often an async waiter re-checks the gate.
+GATE_POLL_S = 0.05
+
+
+async def acquire_slot_async(gate: Any = None, timeout: float | None = None) -> bool:
+    """Wait for a QUERY_GATE slot on the event loop; True once one is held.
+
+    Polls a non-blocking acquire instead of parking a worker thread in
+    ``gate.acquire()``. A parked thread holds a token of anyio's process-wide
+    default thread limiter (40), and the slot holder needs fresh tokens for its
+    own fan-out threads, so 40+ parked waiters would deadlock it until every
+    waiter's timeout expired. A cancelled waiter simply stops polling, so it
+    never takes a slot it no longer wants. The caller releases the slot.
+    """
+    import anyio
+
+    gate = QUERY_GATE if gate is None else gate
+    deadline = anyio.current_time() + (QUERY_GATE_TIMEOUT_S if timeout is None else timeout)
+    while not gate.acquire(blocking=False):
+        if anyio.current_time() >= deadline:
+            return False
+        await anyio.sleep(GATE_POLL_S)
+    return True
+
+
+def _caller_cancelled() -> bool:
+    """True iff this is an anyio worker thread whose awaiting caller was cancelled.
+
+    Outside an anyio worker thread (the bridge, a direct call) there is no
+    caller to cancel, and this is False.
+    """
+    import anyio.from_thread
+
+    try:
+        anyio.from_thread.check_cancelled()
+    except Exception:  # noqa: BLE001 - NoEventLoopError: not an anyio worker thread
+        return False
+    except BaseException:  # noqa: BLE001 - the backend's cancellation exception
+        return True
+    return False
+
+
 @dataclass
 class ToolDeps:
     """Dependencies a single-vault MCP server binds its tools to."""
 
     cfg: Any  # AlfredConfig
-    state_store: Any  # StateStore, shared; written only by vault_feedback
+    state_store: Any  # StateStore; vault_feedback's fallback when engine has no state_for_write
     engine: Any  # QueryEngine
     #: Builds the per-call store for read-only tools. Defaults to a fresh
     #: StateStore(cfg.state_path); tests inject stubs.
@@ -132,6 +182,11 @@ def vault_query_impl(
     with query_slot() as acquired:
         if not acquired:
             return busy_response()
+        if _caller_cancelled():
+            # Abandoned while queued (client timeout, Esc): give the slot back
+            # rather than run a possibly minutes-long query nobody will read,
+            # ahead of the live callers queued behind it.
+            return {"error": "cancelled", "stage": "queued"}
         synthesis_error = None
         try:
             result = engine.query(query, opts)
@@ -317,6 +372,25 @@ def vault_feedback_impl(
 # ---------------------------------------------------------------------------
 
 
+def _feedback_store(deps: ToolDeps) -> contextlib.AbstractContextManager[Any]:
+    """The StateStore vault_feedback writes through, held for the whole write.
+
+    The query engine keeps its own long-lived StateStore and writes
+    MemoryStrength through it on every query (record_access + save). A second
+    store in the same process would leave the engine's copy of a record stale
+    after a feedback write, and the three-way merge lets a record "mine"
+    changed override "theirs" wholesale, so the next query that surfaced the
+    path would save over the feedback. So when the engine offers its store,
+    feedback mutates that one instance under the engine's own state lock.
+    ``deps.state_store`` is the fallback for engines without one (stubs).
+    """
+    writer = getattr(deps.engine, "state_for_write", None)
+    if callable(writer):
+        return writer()
+    return contextlib.nullcontext(deps.state_store)
+
+
+
 def register_tools(mcp: Any, deps: ToolDeps, *, enable_tasks: bool = False) -> list[str]:
     """Bind the seven single-vault tools onto a FastMCP instance.
 
@@ -414,8 +488,9 @@ def register_tools(mcp: Any, deps: ToolDeps, *, enable_tasks: bool = False) -> l
         query: optional — the query that surfaced this result (for audit log)
         """
         # load -> mutate -> save on the shared store must not interleave with
-        # another feedback call (each would save over the other's mutation).
-        with deps.feedback_lock:
-            return vault_feedback_impl(deps.cfg, deps.state_store, path, signal, query=query)
+        # another feedback call (each would save over the other's mutation),
+        # nor with the engine's record_access + save (see _feedback_store).
+        with deps.feedback_lock, _feedback_store(deps) as store:
+            return vault_feedback_impl(deps.cfg, store, path, signal, query=query)
 
     return ["vault_query"] if enable_tasks else []

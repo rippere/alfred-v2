@@ -15,7 +15,7 @@ cheaper and has `vault_read_record`.
 | Question is about | Use |
 |---|---|
 | software, AI, projects, sessions | `mcp__alfred-vault__vault_query` |
-| one known satellite domain (neuroscience, finance, personal) | this server, or the CLI below |
+| one known satellite domain (neuroscience, finance, personal) | this server |
 | "anything we know about X" across domains | this server's `vault_query` |
 
 ## What this server returns
@@ -28,12 +28,20 @@ cheaper and has `vault_read_record`.
   nothing because it errored, not because it had no match. Say so.
 - `{"error": "busy"}` means a query slot was not free in time. Retry later.
 - `vaults_hidden` counts vaults excluded by policy. They are never queried and
-  never named. Don't try to reach them another way.
+  never named. Don't try to reach them another way: not through the `alfred`
+  CLI, not through a config file, not through any other server.
 
 ## Opening a hit
-There is no read tool here. Open a main-vault hit with
-`mcp__alfred-vault__vault_read_record(rel_path=<path>)`. For another vault's
-hit, use `alfred query -c config-<vault>.yaml --json` on the vault host.
+There is no read tool here, and nothing opens a satellite vault's record by
+path. Open a main-vault hit with
+`mcp__alfred-vault__vault_read_record(rel_path=<path>)`. For a hit from a
+satellite vault, the only follow-up is a fresh query on the vault host with
+one of exactly these three configs:
+`alfred query "<text>" -c config-neuroscience.yaml --json`,
+`alfred query "<text>" -c config-finance.yaml --json`, or
+`alfred query "<text>" -c config-personal.yaml --json`.
+It re-runs retrieval over that one vault and returns ranked hits with
+400-character previews, not the full record. Never point it at any other config.
 
 ## Limits
 The server runs under a 3 GB memory cap, and queries are serialized. Don't fan

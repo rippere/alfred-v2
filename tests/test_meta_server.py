@@ -329,11 +329,27 @@ def _everything_a_client_can_see(mcp) -> str:
     return asyncio.run(go())
 
 
+#: Non-bool values a hand edit can produce. Each must fail closed (hidden).
+NON_BOOL_ENTRIES = [
+    {"mcp_exposed": "false", "local_only": True},  # quoted: a non-empty str
+    {"mcp_exposed": "False", "local_only": True},
+    {"mcp_exposed": "no", "local_only": True},
+    {"mcp_exposed": "0", "local_only": True},
+    {"mcp_exposed": 1, "local_only": True},
+    {"mcp_exposed": "no"},
+    {"mcp_exposed": "true"},                       # even a truthy-looking string
+    {"local_only": "yes"},
+    {"local_only": "false"},
+    {"mcp_exposed": True, "local_only": "true"},
+]
+
+
 @pytest.mark.parametrize("hidden_entry", [
     {"mcp_exposed": False, "local_only": True},  # the shipped config-meta.yaml shape
     {"local_only": True},                         # mcp_exposed defaults to not local_only
     {"mcp_exposed": False},
-])
+    *NON_BOOL_ENTRIES,
+], ids=repr)
 def test_hidden_vault_never_appears_in_any_meta_output(tmp_path, monkeypatch, hidden_entry):
     meta_path, seen = _meta_fixture(tmp_path, monkeypatch, hidden_entry)
 
@@ -353,6 +369,35 @@ def test_hidden_vault_never_appears_in_any_meta_output(tmp_path, monkeypatch, hi
     assert status["vaults_hidden"] == 1
     assert list(status["vaults"]) == ["ai-systems"]
     assert "shared.md" in blob  # the exposed vault really was served
+
+
+@pytest.mark.parametrize("text", [
+    'mcp_exposed: "false"\nlocal_only: true',
+    "mcp_exposed: 'no'\nlocal_only: true",
+    'mcp_exposed: "False"',
+    "mcp_exposed: 1",
+    'local_only: "true"',
+])
+def test_entry_exposed_fails_closed_on_quoted_yaml(text, capsys):
+    """A quoted value in config-meta.yaml loads as a str; it must hide, not expose."""
+    entry = yaml.safe_load(f"name: employment\nconfig: x.yaml\n{text}\n")
+    assert meta_server._entry_exposed(entry) is False
+    err = capsys.readouterr().err
+    assert "non-boolean" in err
+    assert "employment" not in err.lower(), "the warning named the hidden vault"
+
+
+@pytest.mark.parametrize("entry,exposed", [
+    ({}, True),
+    ({"local_only": False}, True),
+    ({"local_only": True}, False),
+    ({"mcp_exposed": True}, True),
+    ({"mcp_exposed": True, "local_only": True}, True),
+    ({"mcp_exposed": False}, False),
+    ({"mcp_exposed": False, "local_only": False}, False),
+])
+def test_entry_exposed_on_real_booleans(entry, exposed):
+    assert meta_server._entry_exposed({"name": "v", **entry}) is exposed
 
 
 def test_hidden_vault_probe_would_catch_a_leak(tmp_path, monkeypatch):

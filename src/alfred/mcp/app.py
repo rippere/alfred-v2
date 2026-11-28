@@ -14,6 +14,9 @@ server through :func:`build_server`, which owns the version-sensitive wiring:
   instead of silently shipping tool arguments to an external queue.
 * **Skills (SEP-2640, fastmcp 4.x only).** ``SkillsDirectoryProvider`` is added
   only when the 4.x skills module resolves; on 3.2.4 the skill folders are inert.
+  A server's ``skills_hint`` (the instruction line naming its skill:// URI) is
+  appended to the instructions only when the provider really is added, so a
+  3.2.4 server never points clients at a resource it does not serve.
 
 Everything 4.x-only is imported lazily behind :mod:`alfred.mcp.compat` probes.
 """
@@ -97,6 +100,7 @@ def build_server(
     *,
     register: Register,
     instructions: str | None = None,
+    skills_hint: str | None = None,
     skills_roots: Sequence[Path] = (),
     enable_tasks: bool = False,
 ) -> Any:
@@ -106,12 +110,19 @@ def build_server(
     installed. ``register`` receives the effective value and must declare no
     task tool when it is False; if it does anyway, startup is refused here
     rather than crash-looping in the 4.x lifespan.
+
+    ``skills_hint`` is appended to ``instructions`` only when skills are served.
     """
     import fastmcp
 
     tasks_on = bool(enable_tasks) and compat.tasks_available()
     if enable_tasks and not tasks_on:
         log.warning("mcp.tasks_unavailable", server=name, hint="fastmcp_tasks not installed")
+
+    roots = [Path(r) for r in skills_roots]
+    skills_on = bool(roots) and compat.skills_available()
+    if skills_on and skills_hint:
+        instructions = f"{instructions}\n{skills_hint}" if instructions else skills_hint
 
     mcp = fastmcp.FastMCP(name, instructions=instructions)
     task_tools = sorted(register(mcp, tasks_on) or ())
@@ -125,8 +136,7 @@ def build_server(
         mcp.add_extension(make_tasks_extension())
         log.info("mcp.tasks_enabled", server=name, tools=task_tools)
 
-    roots = [Path(r) for r in skills_roots]
-    if roots and compat.skills_available():
+    if skills_on:
         from fastmcp.skills.provider import SkillsDirectoryProvider
 
         mcp.add_provider(SkillsDirectoryProvider(roots))

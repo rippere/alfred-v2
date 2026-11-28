@@ -167,8 +167,10 @@ def run_server(config_path: Path, host: str = "127.0.0.1", port: int = 8765) -> 
         raise SystemExit("fastmcp not installed. Run: uv pip install fastmcp")
 
     from alfred.config import AlfredConfig
+    from alfred.mcp import compat
     from alfred.mcp.server import deps_from_config
 
+    compat.warn_if_worktree_install()
     cfg = AlfredConfig.load(config_path)
     mcp = build_http_server(deps_from_config(cfg))
 

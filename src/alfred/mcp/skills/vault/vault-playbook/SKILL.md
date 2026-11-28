@@ -5,9 +5,11 @@ description: How to use the alfred-vault MCP tools (mcp__alfred-vault__*) on the
 
 # alfred-vault playbook
 
-This server covers the **main vault only**. The satellite vaults are reached
-through the meta server (`mcp__alfred__*`, see its cross-vault-playbook), or the
-`alfred query -c config-<vault>.yaml --json` CLI on the vault host.
+This server covers the **main vault only**. The satellite vaults (neuroscience,
+finance, personal) are reached through the meta server (`mcp__alfred__*`, see
+its cross-vault-playbook). Vaults hidden from the meta server are off limits:
+never query them by any other route, including the `alfred` CLI or their config
+files.
 
 ## Tool ladder: cheapest first
 1. `vault_entity_lookup(entity_name)` is an exact match on the lowercased name

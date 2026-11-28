@@ -13,6 +13,9 @@ Exposure control (enforced here, in code — not left to a skill or a prompt):
   queried, searched, looked up, or named in any tool result or error. The only
   trace is a count, ``vaults_hidden``. The default is ``not local_only``, so a
   vault marked local_only stays hidden unless it is explicitly exposed.
+  The check fails closed: only a YAML boolean counts. A quoted ``"false"``, a
+  ``no`` string, ``1`` or any other non-bool ``mcp_exposed`` / ``local_only``
+  hides the vault (with a stderr warning that does not name it).
 * ``local_only: true`` marks a vault whose inference must stay on this machine.
   If such a vault is exposed, its Ollama base_url must be a loopback IP
   literal; otherwise the vault is refused and reported in ``vaults_refused``.
@@ -22,7 +25,6 @@ Usage (stdio):
 """
 from __future__ import annotations
 
-import asyncio
 import functools
 import ipaddress
 import sys
@@ -39,9 +41,10 @@ META_SKILLS_ROOTS = (SKILLS_DIR / "meta", SKILLS_DIR / "common")
 
 INSTRUCTIONS = (
     "Alfred meta server: fan-out search across the exposed vaults (tool prefix mcp__alfred__).\n"
-    "Read skill://cross-vault-playbook/SKILL.md before routing a query here.\n"
     "Returns hits only: the synthesis parameter is ignored. Some vaults are hidden by policy."
 )
+#: Appended to INSTRUCTIONS only when the skills provider is actually served (4.x).
+SKILLS_HINT = "Read skill://cross-vault-playbook/SKILL.md before routing a query here."
 
 
 def _load_meta_config(config_path: Path) -> dict:
@@ -64,7 +67,25 @@ def _is_loopback_url(url: str) -> bool:
 
 
 def _entry_exposed(entry: dict) -> bool:
-    return bool(entry.get("mcp_exposed", not entry.get("local_only", False)))
+    """True iff this vault entry may be served. Fails closed on anything odd.
+
+    Only real YAML booleans count. ``mcp_exposed: "false"`` (quoted) loads as a
+    non-empty string, which ``bool()`` would read as exposed; here any
+    non-bool ``mcp_exposed`` or ``local_only`` hides the vault instead. The
+    warning never names the vault: hidden vaults are counted, not named.
+    """
+    exposed = entry.get("mcp_exposed")
+    local_only = entry.get("local_only", False)
+    if not isinstance(local_only, bool) or (exposed is not None and not isinstance(exposed, bool)):
+        print(
+            "[warn] a vault entry in config-meta.yaml has a non-boolean mcp_exposed or "
+            "local_only; it is hidden. Use an unquoted true/false.",
+            file=sys.stderr,
+        )
+        return False
+    if exposed is None:
+        return not local_only
+    return exposed
 
 
 @dataclass
@@ -195,6 +216,32 @@ def _rerank_combined(
         return sorted(deduped, key=lambda h: h["score"], reverse=True)[:top_k]
 
 
+async def _run_in_threads(calls: list[Any]) -> list[Any]:
+    """Run each blocking call in a worker thread; one result or Exception per call.
+
+    An anyio task group, not ``asyncio.gather``: when the caller is cancelled
+    (client timeout, notifications/cancelled), the task group waits for every
+    worker thread, which ``to_thread.run_sync`` shields, before it re-raises.
+    ``gather`` cancels its children natively, which gets round that shield and
+    returns while the threads still run, so the caller's ``finally`` would hand
+    back the QUERY_GATE slot with a whole fan-out still in flight.
+    """
+    import anyio
+
+    out: list[Any] = [None] * len(calls)
+
+    async def one(i: int, fn: Any) -> None:
+        try:
+            out[i] = await anyio.to_thread.run_sync(fn)
+        except Exception as e:  # noqa: BLE001 - per-call failure; cancellation propagates
+            out[i] = e
+
+    async with anyio.create_task_group() as tg:
+        for i, fn in enumerate(calls):
+            tg.start_soon(one, i, fn)
+    return out
+
+
 async def _parallel_query(
     engines: list[tuple[str, Any]],
     query: str,
@@ -205,23 +252,15 @@ async def _parallel_query(
     Returns (combined hits, vaults that answered, vaults that failed). One
     vault failing never hides the others' hits.
     """
-    import anyio
-
-    async def run_one(vault_name: str, engine: Any) -> list[dict[str, Any]]:
-        return await anyio.to_thread.run_sync(
-            functools.partial(_query_one_vault, vault_name, engine, query, top_k_per_vault)
-        )
-
-    results = await asyncio.gather(
-        *[run_one(name, eng) for name, eng in engines], return_exceptions=True
-    )
+    results = await _run_in_threads([
+        functools.partial(_query_one_vault, name, eng, query, top_k_per_vault)
+        for name, eng in engines
+    ])
     combined: list[dict[str, Any]] = []
     answered: list[str] = []
     failed: list[dict[str, str]] = []
     for (name, _), res in zip(engines, results):
-        if isinstance(res, BaseException):
-            if not isinstance(res, Exception):
-                raise res  # cancellation etc. is not a per-vault failure
+        if isinstance(res, Exception):
             print(f"[warn] Query failed for vault '{name}': {res}", file=sys.stderr)
             failed.append({"vault": name, "error": f"{type(res).__name__}: {res}"})
             continue
@@ -243,8 +282,6 @@ async def _parallel_search(
     ``{"vault": name, "error": ...}`` entry instead of silently contributing
     nothing.
     """
-    import anyio
-
     from alfred.mcp.defaults import validate_result_count
     from alfred.mcp.tools import vault_search_impl
 
@@ -262,15 +299,12 @@ async def _parallel_search(
             r["vault"] = vault_name
         return results
 
-    results = await asyncio.gather(
-        *[anyio.to_thread.run_sync(functools.partial(_search, name, cfg)) for name, cfg in vault_cfgs],
-        return_exceptions=True,
+    results = await _run_in_threads(
+        [functools.partial(_search, name, cfg) for name, cfg in vault_cfgs]
     )
     combined: list[dict[str, Any]] = []
     for (name, _), res in zip(vault_cfgs, results):
-        if isinstance(res, BaseException):
-            if not isinstance(res, Exception):
-                raise res
+        if isinstance(res, Exception):
             print(f"[warn] Search failed for vault '{name}': {res}", file=sys.stderr)
             combined.append({"vault": name, "error": f"{type(res).__name__}: {res}"})
             continue
@@ -335,6 +369,7 @@ def build_meta_server(
     return build_server(
         SERVER_NAME,
         instructions=INSTRUCTIONS,
+        skills_hint=SKILLS_HINT,
         register=register,
         skills_roots=META_SKILLS_ROOTS,
         enable_tasks=False,
@@ -360,6 +395,7 @@ def _register_meta_tools(
         synthesis: bool = False,
     ) -> dict[str, Any]:
         import anyio
+        import anyio.lowlevel
 
         from alfred.mcp import tools
         from alfred.mcp.defaults import validate_result_count
@@ -373,27 +409,22 @@ def _register_meta_tools(
         validate_result_count(effective_top_k, param_name="top_k")
 
         # One gate slot for the whole fan-out (never per vault: with one slot,
-        # per-vault acquisition would deadlock against itself).
-        # The acquisition is recorded from inside the worker thread, so a
-        # cancellation delivered as run_sync returns can't leak the slot.
+        # per-vault acquisition would deadlock against itself). The wait runs
+        # on the event loop, never in a worker thread (see acquire_slot_async).
+        # No await sits between a successful acquire and the try, so a
+        # cancellation can't land in between and leak the slot.
         gate = tools.QUERY_GATE
-        held: list[bool] = []
-
-        def _acquire() -> None:
-            if gate.acquire(timeout=tools.QUERY_GATE_TIMEOUT_S):
-                held.append(True)
-
+        if not await tools.acquire_slot_async(gate):
+            return tools.busy_response()
         try:
-            await anyio.to_thread.run_sync(_acquire)
-            if not held:
-                return tools.busy_response()
+            # Cancelled while queued: no fan-out for a caller that has gone.
+            await anyio.lowlevel.checkpoint_if_cancelled()
             all_hits, answered, failed = await _parallel_query(engines, query, top_k_per_vault)
             ranked = await anyio.to_thread.run_sync(
                 functools.partial(_rerank_combined, all_hits, query, effective_top_k)
             )
         finally:
-            if held:
-                gate.release()
+            gate.release()
 
         out: dict[str, Any] = {
             "hits": ranked,
@@ -501,9 +532,11 @@ def run_meta_server(meta_config_path: Path) -> None:
     except ImportError:
         raise SystemExit("fastmcp not installed. Run: uv pip install fastmcp")
 
+    from alfred.mcp import compat
     from alfred.mcp.app import log_to_stderr
 
     log_to_stderr()  # before anything can log: stdout is the protocol stream
+    compat.warn_if_worktree_install()
     mcp = create_meta_server(meta_config_path)
     mcp.run(transport="stdio")
 

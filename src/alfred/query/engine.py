@@ -6,15 +6,17 @@ hybrid search).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
@@ -168,6 +170,20 @@ class QueryEngine:
                     store.load()
                     self._state_store = store  # publish only after load()
         return self._state_store
+
+    @contextlib.contextmanager
+    def state_for_write(self) -> Iterator[Any]:
+        """Yield this engine's StateStore, held under the engine's state lock.
+
+        In-process writers of memory state (MCP vault_feedback) go through
+        here so they share one StateStore instance and one lock with
+        record_access + save. A second StateStore in the same process keeps a
+        copy of each record that goes stale after the other's write, and the
+        three-way merge then lets the stale copy overwrite it on disk.
+        """
+        store = self._get_state()
+        with self._state_lock:
+            yield store
 
     def _get_graph(self):
         if self._graph is None:

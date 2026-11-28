@@ -26,9 +26,10 @@ VAULT_SKILLS_ROOTS = (SKILLS_DIR / "vault", SKILLS_DIR / "common")
 # extension too. Keep it short: it lands in every session's context.
 INSTRUCTIONS = (
     "Alfred vault server: the MAIN knowledge vault only (not the satellite vaults).\n"
-    "Read skill://vault-playbook/SKILL.md for the tool ladder before heavy use.\n"
     "Synthesis is local and slow; pass synthesis=False when you only need sources."
 )
+#: Appended to INSTRUCTIONS only when the skills provider is actually served (4.x).
+SKILLS_HINT = "Read skill://vault-playbook/SKILL.md for the tool ladder before heavy use."
 
 TASKS_ENV = "ALFRED_MCP_TASKS"
 
@@ -53,18 +54,19 @@ def build_vault_server(deps: Any, *, enable_tasks: bool | None = None) -> Any:
     """Construct the stdio vault server over ``deps`` without running it.
 
     ``enable_tasks=None`` reads ALFRED_MCP_TASKS; tasks additionally require
-    fastmcp_tasks to be installed (4.x), and are never enabled on 3.2.4.
+    fastmcp_tasks to be installed (4.x), and are never enabled on 3.2.4. The
+    raw request goes to build_server, which is the one gate: it decides, and
+    logs ``mcp.tasks_unavailable`` when a request can't be honoured.
     """
-    from alfred.mcp import compat
     from alfred.mcp.app import build_server
     from alfred.mcp.tools import register_tools
 
     want_tasks = tasks_requested() if enable_tasks is None else enable_tasks
-    want_tasks = want_tasks and compat.tasks_available()
 
     return build_server(
         SERVER_NAME,
         instructions=INSTRUCTIONS,
+        skills_hint=SKILLS_HINT,
         register=lambda mcp, tasks_on: register_tools(mcp, deps, enable_tasks=tasks_on),
         skills_roots=VAULT_SKILLS_ROOTS,
         enable_tasks=want_tasks,
@@ -79,9 +81,11 @@ def run_server(config_path: Path) -> None:
         raise SystemExit("fastmcp not installed. Run: uv pip install fastmcp")
 
     from alfred.config import AlfredConfig
+    from alfred.mcp import compat
     from alfred.mcp.app import log_to_stderr
 
     log_to_stderr()  # before anything can log: stdout is the protocol stream
+    compat.warn_if_worktree_install()
     cfg = AlfredConfig.load(config_path)
     mcp = build_vault_server(deps_from_config(cfg))
     mcp.run(transport="stdio")

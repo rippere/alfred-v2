@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import sys
 from functools import lru_cache
+from pathlib import Path
 
 # Modules whose presence means the feature can actually run.
 TASKS_MODULE = "fastmcp_tasks"
@@ -65,3 +67,66 @@ def http_app_accepts(*kwargs: str) -> bool:
 
     params = inspect.signature(fastmcp.FastMCP.http_app).parameters
     return all(k in params for k in kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Install-location precheck (run before repointing a live server at a venv)
+# ---------------------------------------------------------------------------
+
+#: Where git worktrees of this repo live. Code imported from here is a feature
+#: branch that a ``git worktree remove`` deletes out from under the process.
+WORKTREE_MARKER = "/.claude/worktrees/"
+
+
+def alfred_package_dir() -> Path:
+    """Directory of the ``alfred`` package this interpreter actually imports."""
+    import alfred
+
+    return Path(alfred.__file__).resolve().parent
+
+
+def install_problem(expected_root: Path | str | None = None, package_dir: Path | None = None) -> str | None:
+    """Why the imported ``alfred`` is not the checkout a live server should run, or None.
+
+    ``expected_root`` is the repo checkout the server runs from (its systemd
+    WorkingDirectory; default: the current directory). The package must be
+    ``<expected_root>/src/alfred``. A venv whose editable install still points
+    at a feature worktree fails here: it would serve frozen branch code and die
+    with ModuleNotFoundError once the worktree is removed.
+    """
+    root = Path(expected_root if expected_root is not None else Path.cwd()).resolve()
+    pkg = (package_dir or alfred_package_dir()).resolve()
+    want = root / "src" / "alfred"
+    if pkg == want:
+        return None
+    hint = (
+        f"alfred is imported from {pkg}, not {want}. Re-point the editable install: "
+        f"uv pip install --python {sys.executable} --no-deps -e {root}"
+    )
+    if WORKTREE_MARKER in pkg.as_posix():
+        hint += " (it points at a git worktree, which disappears on `git worktree remove`)"
+    return hint
+
+
+def warn_if_worktree_install() -> None:
+    """Log a warning at server startup when ``alfred`` comes from a git worktree."""
+    pkg = alfred_package_dir()
+    if WORKTREE_MARKER in pkg.as_posix():
+        import structlog
+
+        structlog.get_logger().warning("mcp.alfred_from_worktree", package_dir=str(pkg))
+
+
+def main(argv: list[str] | None = None) -> int:
+    """``python -m alfred.mcp.compat [ROOT]``: exit 1 unless alfred is ROOT/src/alfred."""
+    args = sys.argv[1:] if argv is None else argv
+    problem = install_problem(args[0] if args else None)
+    if problem:
+        print(f"[fail] {problem}", file=sys.stderr)
+        return 1
+    print(f"[ok] alfred imported from {alfred_package_dir()}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

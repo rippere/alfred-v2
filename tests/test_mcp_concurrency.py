@@ -329,25 +329,140 @@ def test_gate_timeout_returns_busy(cfg, monkeypatch):
     assert "error" not in ok.data
 
 
+def _tool_fns(mcp, *names):
+    async def go():
+        return [(await mcp.get_tool(n)).fn for n in names]
+
+    return asyncio.run(go())
+
+
 def test_feedback_interleaved_with_status_never_loses_a_mutation(cfg):
-    """RACE 1: status reloading the shared store used to drop feedback writes."""
+    """RACE 1, forced: feedback parks between mutate and save while others run.
+
+    While the first vault_feedback is parked after its mutation and before its
+    save, a vault_status, a vault_entity_lookup and a second vault_feedback all
+    run. If status or lookup reloads the shared store (no throwaway read-only
+    store), or the second feedback reloads it (no feedback lock), the parked
+    mutation is dropped and its save writes state without it.
+    """
     from alfred.store.state import StateStore
 
     shared = StateStore(cfg.state_path)
     shared.load()
     deps = ToolDeps(cfg=cfg, state_store=shared, engine=object())
     mcp = build_vault_server(deps, enable_tasks=False)
+    feedback, status, lookup = _tool_fns(mcp, "vault_feedback", "vault_status", "vault_entity_lookup")
 
-    paths = [f"notes/n{i}.md" for i in range(N_THREADS)]
-    calls: list[tuple[str, dict]] = []
-    for p in paths:
-        calls.append(("vault_feedback", {"path": p, "signal": 1}))
-        calls.append(("vault_status", {}))
-        calls.append(("vault_entity_lookup", {"entity_name": "nobody"}))
-    results = asyncio.run(_call_many(mcp, calls))
-    assert all(not r.is_error for r in results)
+    parked = threading.Event()
+    real_save = shared.save
+    first = [True]
+
+    def parking_save(*a, **kw):
+        if first[0]:
+            first[0] = False
+            parked.set()
+            time.sleep(COLLISION_WINDOW_S)  # the others collide with us here
+        return real_save(*a, **kw)
+
+    shared.save = parking_save
+
+    errors: list[BaseException] = []
+
+    def run(fn, **kw):
+        try:
+            fn(**kw)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    t1 = threading.Thread(target=run, args=(feedback,), kwargs={"path": "notes/n1.md", "signal": 1})
+    t1.start()
+    assert parked.wait(5), "first feedback never reached save"
+    others = [
+        threading.Thread(target=run, args=(status,)),
+        threading.Thread(target=run, args=(lookup,), kwargs={"entity_name": "nobody"}),
+        threading.Thread(target=run, args=(feedback,), kwargs={"path": "notes/n2.md", "signal": 1}),
+    ]
+    for t in others:
+        t.start()
+    for t in (t1, *others):
+        t.join(10)
+    assert not errors, errors
 
     fresh = StateStore(cfg.state_path)
     fresh.load()
-    missing = [p for p in paths if p not in fresh.state.memory]
+    missing = [p for p in ("notes/n1.md", "notes/n2.md") if p not in fresh.state.memory]
     assert not missing, f"feedback mutations lost: {missing}"
+
+
+def test_feedback_survives_the_next_query_save(cfg):
+    """CONC-4: a query's record_access + save must not overwrite earlier feedback.
+
+    vault_feedback used to write through ToolDeps.state_store while the engine
+    kept its own StateStore. The engine's copy of the record went stale, and the
+    three-way merge let it overwrite the feedback on the next query's save.
+    """
+    import json
+
+    from alfred.store.state import StateStore
+
+    engine = QueryEngine(cfg)
+    hit = [SearchHit(chunk_id="notes/alpha.md::chunk_00", rel_path="notes/alpha.md", score=1.0)]
+    engine._record_access_and_save(hit)  # an earlier query surfaced the path: count 1
+
+    shared = StateStore(cfg.state_path)
+    shared.load()
+    mcp = build_vault_server(ToolDeps(cfg=cfg, state_store=shared, engine=engine), enable_tasks=False)
+    results = asyncio.run(_call_many(
+        mcp, [("vault_feedback", {"path": "notes/alpha.md", "signal": 1})] * 3
+    ))
+    assert sorted(r.data["access_count"] for r in results) == [2, 3, 4]
+
+    engine._record_access_and_save(hit)  # the next query surfaces it again
+
+    on_disk = json.loads(Path(cfg.state_path).read_text())["memory"]["notes/alpha.md"]
+    assert on_disk["access_count"] == 5, f"feedback lost: access_count {on_disk['access_count']}"
+
+
+def test_record_access_saves_never_overlap(cfg, monkeypatch):
+    """TS-6: the engine's state lock serializes record_access + save.
+
+    StateStore.save has no in-process lock, so two queries finishing together
+    (ALFRED_MCP_QUERY_SLOTS > 1, or the CLI/bridge sharing an engine) would run
+    their snapshot/fold steps interleaved without it.
+    """
+    from alfred.store.state import StateStore
+
+    engine = QueryEngine(cfg)
+    store = engine._get_state()
+    real_save = StateStore.save
+    in_save = {"now": 0, "peak": 0}
+    lock = threading.Lock()
+
+    def slow_save(self, *a, **kw):
+        with lock:
+            in_save["now"] += 1
+            in_save["peak"] = max(in_save["peak"], in_save["now"])
+        try:
+            time.sleep(0.1)
+            return real_save(self, *a, **kw)
+        finally:
+            with lock:
+                in_save["now"] -= 1
+
+    monkeypatch.setattr(StateStore, "save", slow_save)
+    barrier = threading.Barrier(4)
+
+    def worker(i: int) -> None:
+        barrier.wait(5)
+        engine._record_access_and_save(
+            [SearchHit(chunk_id=f"n{i}.md::chunk_00", rel_path=f"n{i}.md", score=1.0)]
+        )
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+
+    assert in_save["peak"] == 1, f"{in_save['peak']} saves of one StateStore overlapped"
+    assert all(f"n{i}.md" in store.state.memory for i in range(4))

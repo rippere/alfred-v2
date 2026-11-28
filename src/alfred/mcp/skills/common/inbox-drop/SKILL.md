@@ -21,7 +21,10 @@ visible to search and query.
 ## The `alfred:source` tag
 You may end the file with `<!-- alfred:source <tag> -->` to record where the
 note came from. It is provenance only: the Curator does not read it, so it
-does not route, deduplicate, or prioritise anything.
+does not route, deduplicate, or prioritise anything. Older notes that describe
+this tag as a dedup or routing key are out of date (a reader was added once
+and reverted). Don't count on it to dedupe: dropping the same note twice
+files it twice.
 
 ## Expect a delay
 A just-dropped note won't show up in `vault_query` or `vault_search` until the
