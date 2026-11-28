@@ -39,8 +39,8 @@ api_budget:
 query:
   top_k: 8
   hopfield_beta: 2.0
-  # rerank_pool: 75   # most candidates FlashRank scores per query (AlfredConfig
-  #                   # default 75); 0 or null scores every candidate
+  # rerank_pool: 100  # most candidates FlashRank scores per query (AlfredConfig
+  #                   # default 100); 0 or null scores every candidate
 
 # Synthesis and every daemon LLM call run on ollama.llm_model above.
 # The old `synthesis:` block (anthropic_model / openrouter_model) was removed
