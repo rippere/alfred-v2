@@ -430,6 +430,13 @@ def query(
         t_table.add_column()
         for step, ms in result.elapsed.items():
             t_table.add_row(step, f"{ms*1000:.1f}ms")
+        if pool := result.rerank_pool:
+            t_table.add_row(
+                "rerank pool",
+                f"{pool['kept']}/{pool['in']} passages ({pool['kept_chars']:,} chars)"
+                + (f", cap {pool['cap']} dropped {pool['dropped']} ({pool['dropped_chars']:,} chars)"
+                   if pool["dropped"] else ""),
+            )
         console.print("[dim]Timing[/dim]")
         console.print(t_table)
 

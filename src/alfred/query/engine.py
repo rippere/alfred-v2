@@ -88,6 +88,10 @@ class QueryResult:
     synthesis_backend: str = ""
     synthesis_model: str = ""
     elapsed: dict[str, float] = field(default_factory=dict)
+    # What reached the cross-encoder: in/kept/dropped counts and chars. Kept
+    # apart from ``elapsed`` (seconds only) so a capped pool is visible
+    # without mixing counts into the timings.
+    rerank_pool: dict[str, int] = field(default_factory=dict)
     query_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
 
@@ -271,6 +275,7 @@ class QueryEngine:
         t["search"] = time.perf_counter() - t0
 
         # ── Step 5: Graph spreading activation (optional) ─────────────────────
+        n_seeds = len(hits)  # _spread_activate appends graph hits after these
         if opts.use_graph:
             t0 = time.perf_counter()
             hits = self._spread_activate(hits, opts.top_k)
@@ -283,6 +288,7 @@ class QueryEngine:
         # at most once for this query, not once per hit plus once per assemble.
         chunk_cache: dict = {}
         texts = {h.chunk_id: (_chunk_text(self.cfg.vault_path, h.chunk_id, chunk_cache) or "") for h in hits}
+        hits, pool_stats = self._cap_rerank_pool(text, hits, n_seeds, texts)
         from alfred.embed.reranker import rerank
         hits = rerank(text, hits, texts, top_n=opts.top_k)
         t["rerank"] = time.perf_counter() - t0
@@ -324,7 +330,7 @@ class QueryEngine:
                 t["synth"] = time.perf_counter() - t0
                 partial = QueryResult(
                     query=text, wiki_hit=wiki_hit, hits=hits, sources=sources,
-                    context=context, elapsed=t,
+                    context=context, elapsed=t, rerank_pool=pool_stats,
                 )
                 raise SynthesisUnavailable(str(e), partial) from e
             t["synth"] = time.perf_counter() - t0
@@ -343,9 +349,41 @@ class QueryEngine:
             synthesis_backend=backend,
             synthesis_model=model,
             elapsed=t,
+            rerank_pool=pool_stats,
         )
         self._log_query(result)
         return result
+
+    def _cap_rerank_pool(
+        self, text: str, hits: list[SearchHit], n_seeds: int, texts: dict[str, str],
+    ) -> tuple[list[SearchHit], dict[str, int]]:
+        """Apply ``cfg.rerank_pool`` to the candidates before the cross-encoder.
+
+        Rerank cost is linear in passages, and two-hop graph expansion can hand
+        it hundreds to thousands of them. Seeds are always kept and graph hits
+        compete for the rest by lexical match to the query, then activation
+        (see select_rerank_pool). Anything
+        dropped is counted, in passages and chars, in the returned stats and
+        logged, so a capped pool is never a silent truncation.
+        """
+        from alfred.embed.reranker import select_rerank_pool
+
+        cap = self.cfg.rerank_pool  # read once: the logged cap is the applied cap
+        pool = select_rerank_pool(hits, n_seeds, cap, query=text, texts=texts)
+        kept_chars = sum(len(texts.get(h.chunk_id, "")) for h in pool.kept)
+        dropped_chars = sum(len(texts.get(h.chunk_id, "")) for h in pool.dropped)
+        stats = {
+            "cap": int(cap or 0),
+            "in": len(hits),
+            "seeds": min(n_seeds, len(hits)),
+            "kept": len(pool.kept),
+            "kept_chars": kept_chars,
+            "dropped": len(pool.dropped),
+            "dropped_chars": dropped_chars,
+        }
+        if pool.capped:
+            log.info("query.rerank_pool_capped", query_len=len(text), **stats)
+        return pool.kept, stats
 
     def _record_access_and_save(self, hits: list[SearchHit]) -> None:
         """record_access + save, serialized per engine and bounded in time.

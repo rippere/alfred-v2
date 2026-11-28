@@ -67,18 +67,18 @@ def test_rerank_no_hits_have_text_skips_ranker_call_and_passes_through(monkeypat
 
 
 def test_rerank_orders_hits_by_fake_ranker_scores_and_sets_rerank_score(monkeypatch):
-    fake_ranker = _FakeRanker()
-    monkeypatch.setattr(reranker, "_get_ranker", lambda: fake_ranker)
+    # Scores come from each passage's own text (the ranker sees one passage
+    # per call), so "b" (text score 2) outranks "a" (text score 1).
+    monkeypatch.setattr(reranker, "_get_ranker", lambda: _ScoreByTextRanker())
 
     hits = [
         SearchHit(chunk_id="a::chunk_00", rel_path="notes/a.md", score=0.1, name="a"),
         SearchHit(chunk_id="b::chunk_00", rel_path="notes/b.md", score=0.2, name="b"),
     ]
-    texts = {"a::chunk_00": "text a", "b::chunk_00": "text b"}
+    texts = {"a::chunk_00": "text 1", "b::chunk_00": "text 2"}
 
     result = reranker.rerank("q", hits, texts, top_n=5)
 
-    # _FakeRanker reverses order, so "b" (added second) should rank first
     assert [h.rel_path for h in result] == ["notes/b.md", "notes/a.md"]
     assert result[0].rerank_score == 2.0
     assert result[1].rerank_score == 1.0
