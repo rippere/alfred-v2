@@ -11,6 +11,7 @@ from datetime import date, datetime, timezone
 import httpx
 import structlog
 
+from alfred.core import llm_meter
 from alfred.core.failures import record_failure
 from alfred.core.local_llm import LocalLLMUnavailable, complete
 from alfred.core.provenance import is_daemon_generated
@@ -356,6 +357,7 @@ class ConsolidatorDaemon(BaseDaemon):
         # with the rest of the cloud chain; the Ollama path below was already the
         # de-facto backend anyway, since the cloud call had been 400-ing on an
         # exhausted credit balance and falling through silently.
+        meta = self._meter_meta(prompt)
         try:
             async with httpx.AsyncClient(timeout=180.0) as client:
                 resp = await client.post(
@@ -363,10 +365,25 @@ class ConsolidatorDaemon(BaseDaemon):
                     json={"model": self.cfg.ollama_llm_model, "prompt": prompt, "stream": False, "think": False},
                 )
                 resp.raise_for_status()
-                return resp.json().get("response", "").strip()
+                body = resp.json()
+            llm_meter.record(ok=True, **meta, **llm_meter.ollama_counts(body))
+            return body.get("response", "").strip()
         except Exception as e:
+            llm_meter.record(ok=False, error=type(e).__name__, **meta)
             self.log.warning("consolidator.ollama_synthesis_error", error=str(e))
             return ""
+
+    def _meter_meta(self, prompt: str) -> dict:
+        """Metering fields for a direct /api/generate call made by the calling method."""
+        return {
+            "kind": "generate",
+            "model": self.cfg.ollama_llm_model,
+            "endpoint": f"{self.cfg.ollama_base_url}/api/generate",
+            "caller": llm_meter.caller(2),  # 0 caller(), 1 _meter_meta, 2 the method calling it
+            "started": time.monotonic(),
+            "prompt_chars": len(prompt),
+            "phash": llm_meter.prompt_hash(self.cfg.ollama_llm_model, prompt),
+        }
 
     async def _generate_wiki_stubs(self, vault_path) -> None:
         """Create wiki stub pages for all person and org records that don't have one yet."""
@@ -420,6 +437,7 @@ class ConsolidatorDaemon(BaseDaemon):
         prompt = _LABEL_PROMPT.format(file_list=file_list)
 
         # ── Primary: Ollama ───────────────────────────────────────────────────
+        meta = self._meter_meta(prompt)
         try:
             async with httpx.AsyncClient(timeout=180.0) as client:
                 resp = await client.post(
@@ -432,7 +450,9 @@ class ConsolidatorDaemon(BaseDaemon):
                     },
                 )
                 resp.raise_for_status()
-                raw = resp.json().get("response", "").strip()
+                body = resp.json()
+            llm_meter.record(ok=True, **meta, **llm_meter.ollama_counts(body))
+            raw = body.get("response", "").strip()
 
             # Parse LABEL: line
             for line in raw.splitlines():
@@ -440,7 +460,8 @@ class ConsolidatorDaemon(BaseDaemon):
                     return line.split(":", 1)[-1].strip()
             if raw:
                 return raw[:50].strip()
-        except Exception:
+        except Exception as e:
+            llm_meter.record(ok=False, error=type(e).__name__, **meta)
             self.log.warning(
                 "consolidator.ollama_error",
                 error=traceback.format_exc(),

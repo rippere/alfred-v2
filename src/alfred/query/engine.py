@@ -596,6 +596,19 @@ class _SyncEmbedder:
 
     def embed(self, text: str) -> list[float]:
         import httpx
-        resp = httpx.post(self.url, json={"model": self.model, "prompt": text}, timeout=30.0)
-        resp.raise_for_status()
-        return resp.json()["embedding"]
+
+        from alfred.core import llm_meter
+
+        meta = {
+            "kind": "embed", "model": self.model, "endpoint": self.url, "caller": llm_meter.caller(2),
+            "started": time.monotonic(), "prompt_chars": len(text),
+        }
+        try:
+            resp = httpx.post(self.url, json={"model": self.model, "prompt": text}, timeout=30.0)
+            resp.raise_for_status()
+            vec = resp.json()["embedding"]
+        except Exception as e:
+            llm_meter.record(ok=False, error=type(e).__name__, **meta)
+            raise
+        llm_meter.record(ok=True, **meta)
+        return vec

@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 import httpx
 import structlog
+
+from alfred.core import llm_meter
 
 log = structlog.get_logger()
 
@@ -40,15 +43,22 @@ class OllamaEmbedder:
 
     async def embed(self, text: str) -> list[float] | None:
         client = await self._client()
+        meta = {
+            "kind": "embed", "model": self.model, "endpoint": self.url, "caller": llm_meter.caller(2),
+            "started": time.monotonic(), "prompt_chars": len(text),
+        }
         for attempt in range(MAX_RETRIES):
             try:
                 resp = await client.post(self.url, json={"model": self.model, "prompt": text})
                 resp.raise_for_status()
-                return resp.json()["embedding"]
+                vec = resp.json()["embedding"]
+                llm_meter.record(ok=True, attempts=attempt + 1, **meta)
+                return vec
             except httpx.HTTPStatusError as e:
                 detail = e.response.text[:200]
                 if "input length exceeds" in detail:
                     log.warning("ollama.embed_skip_too_long", chars=len(text))
+                    llm_meter.record(ok=False, error="input too long", attempts=attempt + 1, **meta)
                     return None
                 delay = RETRY_BASE * (2 ** attempt)
                 log.warning("ollama.embed_retry", attempt=attempt + 1, error=str(e), delay=delay)
@@ -58,6 +68,7 @@ class OllamaEmbedder:
                 log.warning("ollama.embed_retry", attempt=attempt + 1, error=str(e), delay=delay)
                 await asyncio.sleep(delay)
         log.error("ollama.embed_failed", retries=MAX_RETRIES)
+        llm_meter.record(ok=False, error="unreachable", attempts=MAX_RETRIES, **meta)
         # Raise rather than return None. None already means "skip this chunk,
         # it is too long" — a legitimate, permanent property of the text. A
         # dead backend is neither, and conflating the two let the surveyor

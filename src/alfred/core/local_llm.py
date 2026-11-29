@@ -18,8 +18,11 @@ cloud path explicitly; nothing in the daemon fleet uses it.
 from __future__ import annotations
 
 import json as _json
+import time
 
 import httpx
+
+from alfred.core import llm_meter
 
 
 class LocalLLMUnavailable(RuntimeError):
@@ -65,10 +68,20 @@ def complete(
     if json_mode:
         payload["format"] = "json"
 
+    meta = {
+        "kind": "chat",
+        "model": model,
+        "endpoint": f"{base_url}/api/chat",
+        "caller": _who(),
+        "started": time.monotonic(),
+        "prompt_chars": len(system) + len(user),
+        "phash": llm_meter.prompt_hash(model, system, user),
+    }
     try:
         resp = httpx.post(f"{base_url}/api/chat", json=payload, timeout=timeout)
         resp.raise_for_status()
     except httpx.HTTPStatusError as e:
+        llm_meter.record(ok=False, error=f"http {e.response.status_code}", **meta)
         raise LocalLLMUnavailable(
             f"Ollama at {base_url} returned {e.response.status_code} for model {model!r}"
         ) from e
@@ -76,16 +89,28 @@ def complete(
         # Connection refused is the common one: ollama-game-guard stops the
         # service while a game is running. That is a pause, not a failure to
         # classify, and callers must be able to tell the difference.
+        llm_meter.record(ok=False, error=type(e).__name__, **meta)
         raise LocalLLMUnavailable(f"Ollama at {base_url} unreachable: {e}") from e
 
     try:
-        content = resp.json()["message"]["content"]
+        body = resp.json()
+        content = body["message"]["content"]
     except (ValueError, KeyError, TypeError) as e:
+        llm_meter.record(ok=False, error="unparseable response", **meta)
         raise LocalLLMUnavailable(
             f"Ollama at {base_url} returned an unparseable response: {e}"
         ) from e
 
+    llm_meter.record(ok=True, **meta, **llm_meter.ollama_counts(body))
     return content or ""
+
+
+def _who() -> str:
+    """The code that asked for this completion, skipping complete_json's own frame."""
+    who = llm_meter.caller(3)  # 0 caller(), 1 _who, 2 complete, 3 complete's caller
+    if who.startswith(f"{__name__}:"):
+        who = llm_meter.caller(4)
+    return who
 
 
 def complete_json(

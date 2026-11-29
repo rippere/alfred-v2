@@ -26,3 +26,9 @@ def _no_live_vault_corruption_alerts(tmp_path, monkeypatch):
     monkeypatch.setattr(
         lancedb_store, "CORRUPTION_ALERT_INBOX", tmp_path / "no-live-inbox", raising=True
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_live_llm_meter(tmp_path, monkeypatch):
+    """Keep test calls out of the real per-call model meter (~/.local/share/alfred/llm-usage)."""
+    monkeypatch.setenv("ALFRED_LLM_METER_DIR", str(tmp_path / "llm-meter"))

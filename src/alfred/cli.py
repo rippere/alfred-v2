@@ -132,6 +132,33 @@ def status(
     console.print(checks)
 
 
+@app.command("llm-usage")
+def llm_usage(
+    days: float = typer.Option(1.0, "--days", help="Look back this many days"),
+    by: str = typer.Option("instance,kind,caller", "--by", help="Comma-separated group keys (instance,kind,caller,model,endpoint)"),
+    as_json: bool = typer.Option(False, "--json", help="Print rows as JSON"),
+):
+    """Roll up the per-call model meter (~/.local/share/alfred/llm-usage)."""
+    from alfred.core import llm_meter
+
+    keys = tuple(k.strip() for k in by.split(",") if k.strip())
+    rows = llm_meter.summarize(llm_meter.read_records(days=days), by=keys)
+    if as_json:
+        print(json.dumps(rows, indent=2))
+        return
+    if not rows:
+        console.print(f"[yellow]No metered calls in the last {days:g} day(s) under {llm_meter.meter_dir()}[/yellow]")
+        return
+    table = Table(box=box.SIMPLE, title=f"Model calls, last {days:g} day(s)")
+    cols = [*keys, "calls", "failed", "prompt_tokens", "completion_tokens", "p50_ms", "p95_ms", "busy_s", "loads", "repeats"]
+    for c in cols:
+        table.add_column(c, justify="left" if c in keys else "right")
+    for r in rows:
+        table.add_row(*(f"{r[c]:,}" if isinstance(r[c], int) else str(r[c]) for c in cols))
+    console.print(table)
+    console.print("[dim]busy_s = summed latency; loads = calls that had to load the model; repeats = calls whose exact prompt was already sent in this window[/dim]")
+
+
 @app.command()
 def up(
     config: Path = typer.Option(_DEFAULT_CONFIG, "--config", "-c"),
@@ -144,6 +171,9 @@ def up(
     import sys
 
     cfg = _load(config)
+
+    from alfred.core import llm_meter
+    llm_meter.configure(llm_meter.instance_from_config(config))
     pid_path = cfg.data_dir / "alfred.pid"
 
     if not no_pid_check and pid_path.exists():
