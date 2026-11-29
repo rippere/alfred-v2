@@ -6,6 +6,8 @@ import asyncio
 import httpx
 import structlog
 
+from alfred.core import llm_meter
+
 log = structlog.get_logger()
 
 MAX_RETRIES = 5
@@ -40,34 +42,46 @@ class OllamaEmbedder:
 
     async def embed(self, text: str) -> list[float] | None:
         client = await self._client()
-        for attempt in range(MAX_RETRIES):
-            try:
-                resp = await client.post(self.url, json={"model": self.model, "prompt": text})
-                resp.raise_for_status()
-                return resp.json()["embedding"]
-            except httpx.HTTPStatusError as e:
-                detail = e.response.text[:200]
-                if "input length exceeds" in detail:
-                    log.warning("ollama.embed_skip_too_long", chars=len(text))
-                    return None
-                delay = RETRY_BASE * (2 ** attempt)
-                log.warning("ollama.embed_retry", attempt=attempt + 1, error=str(e), delay=delay)
-                await asyncio.sleep(delay)
-            except (httpx.ConnectError, httpx.TimeoutException) as e:
-                delay = RETRY_BASE * (2 ** attempt)
-                log.warning("ollama.embed_retry", attempt=attempt + 1, error=str(e), delay=delay)
-                await asyncio.sleep(delay)
-        log.error("ollama.embed_failed", retries=MAX_RETRIES)
-        # Raise rather than return None. None already means "skip this chunk,
-        # it is too long" — a legitimate, permanent property of the text. A
-        # dead backend is neither, and conflating the two let the surveyor
-        # treat an outage as "this file has no embeddable content": it deleted
-        # the file's existing vectors as stale, wrote FileState(chunk_ids=[]),
-        # and because the md5 then matched, _compute_diff never looked at the
-        # file again. Silent, permanent loss of that file from search.
-        raise EmbeddingBackendUnavailable(
-            f"Ollama embeddings at {self.url} unreachable after {MAX_RETRIES} retries"
-        )
+        last_error = "no attempt made"
+        with llm_meter.Call(
+            kind="embed", model=self.model, endpoint=self.url,
+            caller=llm_meter.caller(2), prompt_chars=len(text),
+        ) as call:
+            for attempt in range(MAX_RETRIES):
+                call.attempt()
+                try:
+                    resp = await client.post(self.url, json={"model": self.model, "prompt": text})
+                    resp.raise_for_status()
+                    vec = resp.json()["embedding"]
+                    call.ok()
+                    return vec
+                except httpx.HTTPStatusError as e:
+                    detail = e.response.text[:200]
+                    if "input length exceeds" in detail:
+                        log.warning("ollama.embed_skip_too_long", chars=len(text))
+                        call.fail("input too long")
+                        return None
+                    last_error = f"http {e.response.status_code}"
+                    delay = RETRY_BASE * (2 ** attempt)
+                    log.warning("ollama.embed_retry", attempt=attempt + 1, error=str(e), delay=delay)
+                    await asyncio.sleep(delay)
+                except (httpx.ConnectError, httpx.TimeoutException) as e:
+                    last_error = type(e).__name__
+                    delay = RETRY_BASE * (2 ** attempt)
+                    log.warning("ollama.embed_retry", attempt=attempt + 1, error=str(e), delay=delay)
+                    await asyncio.sleep(delay)
+            log.error("ollama.embed_failed", retries=MAX_RETRIES)
+            call.fail(f"gave up: {last_error}")
+            # Raise rather than return None. None already means "skip this chunk,
+            # it is too long" — a legitimate, permanent property of the text. A
+            # dead backend is neither, and conflating the two let the surveyor
+            # treat an outage as "this file has no embeddable content": it deleted
+            # the file's existing vectors as stale, wrote FileState(chunk_ids=[]),
+            # and because the md5 then matched, _compute_diff never looked at the
+            # file again. Silent, permanent loss of that file from search.
+            raise EmbeddingBackendUnavailable(
+                f"Ollama embeddings at {self.url} unreachable after {MAX_RETRIES} retries"
+            )
 
     async def embed_batch(self, texts: list[str]) -> list[list[float] | None]:
         results = []

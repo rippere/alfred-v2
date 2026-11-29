@@ -596,6 +596,15 @@ class _SyncEmbedder:
 
     def embed(self, text: str) -> list[float]:
         import httpx
-        resp = httpx.post(self.url, json={"model": self.model, "prompt": text}, timeout=30.0)
-        resp.raise_for_status()
-        return resp.json()["embedding"]
+
+        from alfred.core import llm_meter
+
+        with llm_meter.Call(
+            kind="embed", model=self.model, endpoint=self.url,
+            caller=llm_meter.caller(2), prompt_chars=len(text),
+        ) as call:
+            resp = httpx.post(self.url, json={"model": self.model, "prompt": text}, timeout=30.0)
+            resp.raise_for_status()
+            vec = resp.json()["embedding"]
+            call.ok()
+            return vec

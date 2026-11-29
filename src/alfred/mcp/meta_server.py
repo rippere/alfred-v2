@@ -109,6 +109,9 @@ def _build_engines(meta_raw: dict) -> MetaVaults:
     from alfred.config import AlfredConfig
     from alfred.query.engine import QueryEngine
 
+    from alfred.core import llm_meter
+    llm_meter.configure("mcp-meta")  # one process serves every vault
+
     out = MetaVaults()
     for vault_entry in meta_raw.get("vaults", []) or []:
         if not _entry_exposed(vault_entry):
