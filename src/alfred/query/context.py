@@ -7,7 +7,7 @@ from pathlib import Path
 import structlog
 
 from alfred.core.vault import chunk_record, parse_file
-from alfred.store.types import SearchHit
+from alfred.store.types import SearchHit, display_score, rank_key
 
 log = structlog.get_logger()
 
@@ -44,13 +44,15 @@ def assemble(
     if cache is None:
         cache = {}
 
-    # Deduplicate: keep highest-scoring chunk per rel_path
+    # Deduplicate: keep the best-ranked chunk per rel_path, then order files
+    # by the same key the engine ranks with (the cross-encoder's score when it
+    # ran), not the pre-rerank score, whose scale differs by retrieval source.
     by_file: dict[str, SearchHit] = {}
     for h in hits:
-        if h.rel_path not in by_file or h.score > by_file[h.rel_path].score:
+        if h.rel_path not in by_file or rank_key(h) > rank_key(by_file[h.rel_path]):
             by_file[h.rel_path] = h
 
-    ranked = sorted(by_file.values(), key=lambda h: h.score, reverse=True)
+    ranked = sorted(by_file.values(), key=rank_key, reverse=True)
 
     parts: list[str] = []
     sources: list[SourceRef] = []
@@ -65,7 +67,7 @@ def assemble(
             if remaining < 200:
                 break
             text = text[:remaining] + "...[truncated]"
-        block = f"[Source: {hit.rel_path}  score={hit.score:.3f}]\n{text}"
+        block = f"[Source: {hit.rel_path}  score={display_score(hit):.3f}]\n{text}"
         parts.append(block)
         sources.append(SourceRef(
             chunk_id=hit.chunk_id,

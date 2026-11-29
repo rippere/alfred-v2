@@ -10,7 +10,9 @@ def adjust_scores(hits: list[SearchHit], state: PipelineState) -> list[SearchHit
     for hit in hits:
         strength = state.memory.get(hit.rel_path)
         if strength:
-            hit.score = hit.score * strength.score_modifier()
+            modifier = strength.score_modifier()
+            hit.memory_modifier = modifier
+            hit.score = hit.score * modifier
     return hits
 
 
