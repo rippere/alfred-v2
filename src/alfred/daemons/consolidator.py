@@ -357,21 +357,22 @@ class ConsolidatorDaemon(BaseDaemon):
         # with the rest of the cloud chain; the Ollama path below was already the
         # de-facto backend anyway, since the cloud call had been 400-ing on an
         # exhausted credit balance and falling through silently.
-        meta = self._meter_meta(prompt)
-        try:
-            async with httpx.AsyncClient(timeout=180.0) as client:
-                resp = await client.post(
-                    f"{self.cfg.ollama_base_url}/api/generate",
-                    json={"model": self.cfg.ollama_llm_model, "prompt": prompt, "stream": False, "think": False},
-                )
-                resp.raise_for_status()
-                body = resp.json()
-            llm_meter.record(ok=True, **meta, **llm_meter.ollama_counts(body))
-            return body.get("response", "").strip()
-        except Exception as e:
-            llm_meter.record(ok=False, error=type(e).__name__, **meta)
-            self.log.warning("consolidator.ollama_synthesis_error", error=str(e))
-            return ""
+        with llm_meter.Call(**self._meter_meta(prompt)) as call:
+            try:
+                async with httpx.AsyncClient(timeout=180.0) as client:
+                    resp = await client.post(
+                        f"{self.cfg.ollama_base_url}/api/generate",
+                        json={"model": self.cfg.ollama_llm_model, "prompt": prompt, "stream": False, "think": False},
+                    )
+                    resp.raise_for_status()
+                    body = resp.json()
+                text = body.get("response", "").strip()
+            except Exception as e:
+                call.fail(type(e).__name__)
+                self.log.warning("consolidator.ollama_synthesis_error", error=str(e))
+                return ""
+            call.ok(**llm_meter.ollama_counts(body))
+            return text
 
     def _meter_meta(self, prompt: str) -> dict:
         """Metering fields for a direct /api/generate call made by the calling method."""
@@ -380,7 +381,6 @@ class ConsolidatorDaemon(BaseDaemon):
             "model": self.cfg.ollama_llm_model,
             "endpoint": f"{self.cfg.ollama_base_url}/api/generate",
             "caller": llm_meter.caller(2),  # 0 caller(), 1 _meter_meta, 2 the method calling it
-            "started": time.monotonic(),
             "prompt_chars": len(prompt),
             "phash": llm_meter.prompt_hash(self.cfg.ollama_llm_model, prompt),
         }
@@ -437,35 +437,35 @@ class ConsolidatorDaemon(BaseDaemon):
         prompt = _LABEL_PROMPT.format(file_list=file_list)
 
         # ── Primary: Ollama ───────────────────────────────────────────────────
-        meta = self._meter_meta(prompt)
-        try:
-            async with httpx.AsyncClient(timeout=180.0) as client:
-                resp = await client.post(
-                    f"{self.cfg.ollama_base_url}/api/generate",
-                    json={
-                        "model": self.cfg.ollama_llm_model,
-                        "prompt": prompt,
-                        "stream": False,
-                        "think": False,
-                    },
-                )
-                resp.raise_for_status()
-                body = resp.json()
-            llm_meter.record(ok=True, **meta, **llm_meter.ollama_counts(body))
-            raw = body.get("response", "").strip()
+        with llm_meter.Call(**self._meter_meta(prompt)) as call:
+            try:
+                async with httpx.AsyncClient(timeout=180.0) as client:
+                    resp = await client.post(
+                        f"{self.cfg.ollama_base_url}/api/generate",
+                        json={
+                            "model": self.cfg.ollama_llm_model,
+                            "prompt": prompt,
+                            "stream": False,
+                            "think": False,
+                        },
+                    )
+                    resp.raise_for_status()
+                    body = resp.json()
+                raw = body.get("response", "").strip()
+                call.ok(**llm_meter.ollama_counts(body))
 
-            # Parse LABEL: line
-            for line in raw.splitlines():
-                if line.upper().startswith("LABEL:"):
-                    return line.split(":", 1)[-1].strip()
-            if raw:
-                return raw[:50].strip()
-        except Exception as e:
-            llm_meter.record(ok=False, error=type(e).__name__, **meta)
-            self.log.warning(
-                "consolidator.ollama_error",
-                error=traceback.format_exc(),
-            )
+                # Parse LABEL: line
+                for line in raw.splitlines():
+                    if line.upper().startswith("LABEL:"):
+                        return line.split(":", 1)[-1].strip()
+                if raw:
+                    return raw[:50].strip()
+            except Exception as e:
+                call.fail(type(e).__name__)
+                self.log.warning(
+                    "consolidator.ollama_error",
+                    error=traceback.format_exc(),
+                )
 
         # ── Fallback 1: local model ───────────────────────────────────────────
         try:

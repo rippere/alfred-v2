@@ -24,7 +24,7 @@ import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import structlog
 
@@ -34,7 +34,7 @@ DEFAULT_DIR = Path.home() / ".local" / "share" / "alfred" / "llm-usage"
 
 _instance: str = os.environ.get("ALFRED_INSTANCE", "adhoc")
 _write_lock = threading.Lock()
-_warned = False
+_failures = 0
 
 
 def configure(instance: str) -> None:
@@ -72,9 +72,12 @@ def caller(depth: int = 2) -> str:
     """``module:function`` of the frame ``depth`` levels above this call."""
     try:
         f = sys._getframe(depth)
-    except ValueError:
+        code = f.f_code
+        # co_qualname (3.11+) keeps the enclosing method for closures, e.g.
+        # Janitor._rewrite_note.<locals>._call instead of a bare _call.
+        return f"{f.f_globals.get('__name__', '?')}:{getattr(code, 'co_qualname', code.co_name)}"
+    except Exception:  # noqa: BLE001 - metering must never raise into a caller
         return "unknown"
-    return f"{f.f_globals.get('__name__', '?')}:{f.f_code.co_name}"
 
 
 def ollama_counts(body: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -86,16 +89,21 @@ def ollama_counts(body: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(body, Mapping):
         return {}
 
-    def _ms(key: str) -> int | None:
+    def _int(key: str, scale: int = 1) -> int | None:
         v = body.get(key)
-        return int(v / 1_000_000) if isinstance(v, (int, float)) else None
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        try:
+            return int(v / scale)
+        except (ValueError, OverflowError):  # NaN / Infinity
+            return None
 
     return {
-        "prompt_tokens": body.get("prompt_eval_count"),
-        "completion_tokens": body.get("eval_count"),
-        "load_ms": _ms("load_duration"),
-        "prompt_ms": _ms("prompt_eval_duration"),
-        "gen_ms": _ms("eval_duration"),
+        "prompt_tokens": _int("prompt_eval_count"),
+        "completion_tokens": _int("eval_count"),
+        "load_ms": _int("load_duration", 1_000_000),
+        "prompt_ms": _int("prompt_eval_duration", 1_000_000),
+        "gen_ms": _int("eval_duration", 1_000_000),
     }
 
 
@@ -113,7 +121,34 @@ def record(
     **counts: Any,
 ) -> None:
     """Append one call record. ``started`` is a ``time.monotonic()`` taken before the call."""
-    global _warned
+    try:
+        _record(kind=kind, model=model, endpoint=endpoint, caller=caller, started=started, ok=ok,
+                prompt_chars=prompt_chars, phash=phash, error=error, **counts)
+    except Exception:  # noqa: BLE001 - metering must never raise into a caller
+        _note_failure("unexpected error building the record")
+
+
+def _note_failure(why: str) -> None:
+    """Log a meter failure: the first one, then every 1000th, so a full disk stays visible."""
+    global _failures
+    _failures += 1
+    if _failures == 1 or _failures % 1000 == 0:
+        log.warning("llm_meter.write_failed", error=why, failures=_failures, dir=str(meter_dir()))
+
+
+def _record(
+    *,
+    kind: str,
+    model: str,
+    endpoint: str,
+    caller: str,
+    started: float,
+    ok: bool,
+    prompt_chars: int,
+    phash: str | None,
+    error: str | None,
+    **counts: Any,
+) -> None:
     if not enabled():
         return
     now = time.time()
@@ -125,7 +160,7 @@ def record(
         "model": model,
         "endpoint": endpoint,
         "ok": ok,
-        "latency_ms": int((time.monotonic() - started) * 1000),
+        "latency_ms": round((time.monotonic() - started) * 1000),
         "prompt_chars": prompt_chars,
     }
     if phash:
@@ -141,9 +176,58 @@ def record(
         with _write_lock, open(path, "a", encoding="utf-8") as fh:
             fh.write(line)
     except OSError as e:
-        if not _warned:
-            _warned = True
-            log.warning("llm_meter.write_failed", error=str(e), dir=str(meter_dir()))
+        _note_failure(str(e))
+
+
+class Call:
+    """Exactly one record per model call, whatever happens inside the block.
+
+        with llm_meter.Call(kind="chat", model=m, endpoint=url, caller=who, prompt_chars=n) as call:
+            body = post(...)
+            text = parse(body)
+            call.ok(**llm_meter.ollama_counts(body))
+
+    ``ok()`` / ``fail()`` record explicitly; an exception (including
+    CancelledError) or leaving the block without either records a failure
+    named after the exception. ``attempt()`` restarts the latency clock for a
+    retry, so ``latency_ms`` is the final attempt only and backoff waits go to
+    ``wait_ms``.
+    """
+
+    def __init__(self, **meta: Any) -> None:
+        self.meta = meta
+        self._t0 = time.monotonic()
+        self.meta.setdefault("started", self._t0)
+        self.attempts = 0
+        self.done = False
+
+    def attempt(self) -> None:
+        self.attempts += 1
+        self.meta["started"] = time.monotonic()
+
+    def _extra(self) -> dict[str, Any]:
+        if self.attempts <= 1:
+            return {}
+        return {"attempts": self.attempts,
+                "wait_ms": round((self.meta["started"] - self._t0) * 1000)}
+
+    def ok(self, **counts: Any) -> None:
+        if not self.done:
+            self.done = True
+            record(ok=True, **self.meta, **self._extra(), **counts)
+
+    def fail(self, error: str, **counts: Any) -> None:
+        if not self.done:
+            self.done = True
+            record(ok=False, error=error, **self.meta, **self._extra(), **counts)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, et, ev, tb) -> bool:
+        if not self.done:
+            self.fail(et.__name__ if et else "no outcome recorded")
+        return False
 
 
 # ── Rollup ────────────────────────────────────────────────────────────────────

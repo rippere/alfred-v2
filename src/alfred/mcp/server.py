@@ -87,6 +87,8 @@ def run_server(config_path: Path) -> None:
     log_to_stderr()  # before anything can log: stdout is the protocol stream
     compat.warn_if_worktree_install()
     cfg = AlfredConfig.load(config_path)
+    from alfred.core import llm_meter
+    llm_meter.configure("mcp-" + llm_meter.instance_from_config(config_path))
     mcp = build_vault_server(deps_from_config(cfg))
     mcp.run(transport="stdio")
 

@@ -20,6 +20,8 @@ _DEFAULT_CONFIG = _REPO_ROOT / "config.yaml"
 
 def _load(config_path: Path):
     from alfred.config import AlfredConfig
+    from alfred.core import llm_meter
+    llm_meter.configure(llm_meter.instance_from_config(config_path))
     return AlfredConfig.load(config_path)
 
 
@@ -155,7 +157,7 @@ def llm_usage(
         table.add_column(c, justify="left" if c in keys else "right")
     for r in rows:
         table.add_row(*(f"{r[c]:,}" if isinstance(r[c], int) else str(r[c]) for c in cols))
-    console.print(table)
+    Console(width=max(console.width, 170)).print(table)  # wide table; don't truncate columns to 80 cols
     console.print("[dim]busy_s = summed latency; loads = calls that had to load the model; repeats = calls whose exact prompt was already sent in this window[/dim]")
 
 
@@ -171,9 +173,6 @@ def up(
     import sys
 
     cfg = _load(config)
-
-    from alfred.core import llm_meter
-    llm_meter.configure(llm_meter.instance_from_config(config))
     pid_path = cfg.data_dir / "alfred.pid"
 
     if not no_pid_check and pid_path.exists():

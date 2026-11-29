@@ -54,7 +54,7 @@ def test_complete_json_attributes_the_real_caller(meter, monkeypatch):
 
     assert classify() == {"a": 1}
     (rec,) = _records(meter)
-    assert rec["caller"].endswith(":classify")
+    assert rec["caller"].endswith(".<locals>.classify")
 
 
 def test_unreachable_backend_is_recorded_and_still_raises(meter, monkeypatch):
@@ -119,3 +119,64 @@ def test_read_records_respects_the_window(meter):
 ])
 def test_instance_from_config(name, expected):
     assert llm_meter.instance_from_config(name) == expected
+
+
+def test_closure_run_in_a_thread_is_named_after_its_method(meter, monkeypatch):
+    import asyncio
+
+    _ollama_ok(monkeypatch, {"message": {"content": "x"}})
+
+    class Janitor:
+        async def rewrite_note(self):
+            def _call():
+                return local_llm.complete("s", "u", base_url="http://x", model="m")
+            return await asyncio.to_thread(_call)
+
+    asyncio.run(Janitor().rewrite_note())
+    (rec,) = _records(meter)
+    assert "Janitor.rewrite_note.<locals>._call" in rec["caller"]
+
+
+def test_call_records_exactly_once_on_cancellation(meter):
+    with pytest.raises(KeyboardInterrupt), \
+            llm_meter.Call(kind="chat", model="m", endpoint="e", caller="c", prompt_chars=1):
+        raise KeyboardInterrupt
+    with llm_meter.Call(kind="chat", model="m", endpoint="e", caller="c", prompt_chars=1) as call:
+        call.ok()
+        call.fail("late")  # ignored: outcome already recorded
+    recs = _records(meter)
+    assert [(r["ok"], r.get("error")) for r in recs] == [(False, "KeyboardInterrupt"), (True, None)]
+
+
+def test_retry_latency_is_final_attempt_and_waits_are_separate(meter, monkeypatch):
+    t = [100.0]
+    monkeypatch.setattr(llm_meter.time, "monotonic", lambda: t[0])
+    with llm_meter.Call(kind="embed", model="m", endpoint="e", caller="c", prompt_chars=1) as call:
+        call.attempt(); t[0] += 2.0          # first attempt fails, then backoff
+        t[0] += 4.0
+        call.attempt(); t[0] += 0.05         # second attempt succeeds
+        call.ok()
+    (rec,) = _records(meter)
+    assert rec["latency_ms"] == 50 and rec["attempts"] == 2 and rec["wait_ms"] == 6000
+
+
+def test_embedder_records_one_line_per_embed(meter, monkeypatch):
+    import asyncio
+
+    from alfred.embed.ollama import OllamaEmbedder
+
+    class FakeClient:
+        is_closed = False
+        async def post(self, url, json=None):
+            return httpx.Response(200, json={"embedding": [0.1]}, request=httpx.Request("POST", url))
+
+    emb = OllamaEmbedder("http://x:11434", "nomic")
+    emb._http = FakeClient()
+    assert asyncio.run(emb.embed("hello")) == [0.1]
+    (rec,) = _records(meter)
+    assert rec["kind"] == "embed" and rec["ok"] is True and rec["prompt_chars"] == 5
+
+
+def test_bad_ollama_numbers_do_not_break_counts():
+    assert llm_meter.ollama_counts({"load_duration": float("nan"), "eval_count": True})["load_ms"] is None
+    assert llm_meter.ollama_counts({"eval_count": True})["completion_tokens"] is None
