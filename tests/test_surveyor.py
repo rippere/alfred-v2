@@ -517,3 +517,19 @@ def test_recluster_partial_drop_of_labeled_clusters_still_drops(tmp_path, monkey
     asyncio.run(daemon._recluster())
 
     assert set(clusters) == {"semantic_0", "semantic_1"}
+
+
+def test_recluster_all_noise_keeps_never_labeled_clusters(tmp_path, monkeypatch):
+    """Real state has no labeled clusters yet, so only the empty-clustering
+    guard (not the labeled mass-drop guard) protects this case."""
+    from alfred.core.models import ClusterState
+
+    daemon = _guard_daemon(tmp_path, monkeypatch, lambda n: [-1] * n)
+    for i in (7, 8, 9):
+        daemon.state.state.clusters[f"semantic_{i}"] = ClusterState(
+            cluster_id=i, member_files=["g1.md", "g2.md"],
+        )
+
+    asyncio.run(daemon._recluster())
+
+    assert set(daemon.state.state.clusters) == {"semantic_7", "semantic_8", "semantic_9"}
