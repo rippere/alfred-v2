@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from structlog.testing import capture_logs
@@ -315,3 +316,220 @@ def test_tick_exception_is_caught_and_logged_not_propagated(tmp_path, monkeypatc
               and e.get("event") == "surveyor.tick_error"]
     assert len(errors) == 1
     assert "simulated surveyor tick failure" in errors[0]["error"]
+
+
+class _RowsStore:
+    """query_all() returns canned rows, in whatever order the test chose."""
+
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = rows
+
+    def query_all(self, output_fields=None) -> list[dict]:
+        return [dict(r) for r in self.rows]
+
+    def file_vectors(self):
+        """Same contract as LanceDBStore.file_vectors: sorted paths, each
+        represented by its lowest-numbered chunk."""
+        import numpy as np
+
+        best: dict[str, tuple[str, list[float]]] = {}
+        for r in self.rows:
+            path, chunk = r["id"].rsplit("::", 1)
+            if path not in best or chunk < best[path][0]:
+                best[path] = (chunk, r["embedding"])
+        paths = sorted(best)
+        return paths, np.array([best[p][1] for p in paths], dtype=np.float32)
+
+
+class _PositionalHDBSCAN:
+    """Stands in for HDBSCAN where its output depends on input order, as the
+    real one's does on the live vectors (the neuro vault's own vectors,
+    shuffled, kept 13 of 30 clusters). Pairs up consecutive rows."""
+
+    seen_inputs: ClassVar[list] = []
+
+    def __init__(self, **kwargs) -> None:
+        pass
+
+    def fit_predict(self, vectors):
+        import numpy as np
+
+        _PositionalHDBSCAN.seen_inputs.append(vectors.copy())
+        return np.array([i // 2 for i in range(len(vectors))])
+
+
+def _rows() -> list[dict]:
+    # Two chunks for a.md: its first chunk (value 1.0) is the one that must
+    # represent it, whichever row the store happens to return first.
+    return [
+        {"id": "a.md::chunk_01", "embedding": [9.0, 0.0]},
+        {"id": "a.md::chunk_00", "embedding": [1.0, 0.0]},
+        {"id": "b.md::chunk_00", "embedding": [2.0, 0.0]},
+        {"id": "c.md::chunk_00", "embedding": [3.0, 0.0]},
+        {"id": "d.md::chunk_00", "embedding": [4.0, 0.0]},
+    ]
+
+
+def _clusters_for(tmp_path, monkeypatch, rows) -> dict[str, list[str]]:
+    import sklearn.cluster
+
+    monkeypatch.setattr(sklearn.cluster, "HDBSCAN", _PositionalHDBSCAN)
+    tmp_path.mkdir()
+    daemon = _make_daemon(tmp_path)
+    daemon.cfg.data_dir.mkdir()  # graph.pkl lives there
+    daemon.store = _RowsStore(rows)
+    asyncio.run(daemon._recluster())
+    return {k: sorted(c.member_files) for k, c in daemon.state.state.clusters.items()}
+
+
+def test_recluster_keeps_the_cluster_object_and_its_bookkeeping(tmp_path, monkeypatch):
+    """Reclustering updates an existing cluster in place: its label and
+    synthesis bookkeeping ride along, and a consolidator pass holding the
+    object keeps writing to the one that gets saved."""
+    import numpy as np
+    import sklearn.cluster
+
+    import alfred.daemons.surveyor as surveyor_mod
+    from alfred.core.models import ClusterState
+
+    (tmp_path / "x").mkdir()
+    monkeypatch.setattr(sklearn.cluster, "HDBSCAN", _PositionalHDBSCAN)
+    # The real clusterer runs in a spawned child, which never sees the patch
+    # above; pair up consecutive files in-process instead.
+    monkeypatch.setattr(
+        surveyor_mod, "cluster_labels_isolated",
+        lambda vectors, *a, **k: np.array([i // 2 for i in range(len(vectors))]),
+    )
+    daemon = _make_daemon(tmp_path / "x")
+    daemon.cfg.hdbscan_min_cluster_size = 2
+    daemon.cfg.data_dir.mkdir()
+    daemon.store = _RowsStore(_rows())
+    held = ClusterState(
+        cluster_id=0,
+        label=["alpha"],
+        member_files=["a.md", "b.md"],
+        last_labeled="2026-09-24T00:00:00+00:00",
+        consolidated_chunk_id="synthesis/alpha.md",
+    )
+    held.labeled_members = "fp-labeled"
+    held.synthesized_members = "fp-synth"
+    daemon.state.state.clusters["semantic_0"] = held
+
+    asyncio.run(daemon._recluster())
+
+    assert daemon.state.state.clusters["semantic_0"] is held
+    assert held.label == ["alpha"]
+    assert held.consolidated_chunk_id == "synthesis/alpha.md"
+    assert (held.labeled_members, held.synthesized_members) == ("fp-labeled", "fp-synth")
+    # The recluster really ran: membership refreshed on the held object, and
+    # the second pair became a new cluster.
+    assert held.member_files == ["a.md", "b.md"]
+    assert daemon.state.state.clusters["semantic_1"].member_files == ["c.md", "d.md"]
+
+
+def test_recluster_drops_semantic_clusters_it_no_longer_produces(tmp_path, monkeypatch):
+    """Keys that fall out of the clustering used to linger with stale members
+    forever (1,707 keys for ~830 live clusters in the main vault)."""
+    import numpy as np
+
+    import alfred.daemons.surveyor as surveyor_mod
+    from alfred.core.models import ClusterState
+
+    (tmp_path / "x").mkdir()
+    monkeypatch.setattr(
+        surveyor_mod, "cluster_labels_isolated",
+        lambda vectors, *a, **k: np.array([i // 2 for i in range(len(vectors))]),
+    )
+    daemon = _make_daemon(tmp_path / "x")
+    daemon.cfg.hdbscan_min_cluster_size = 2
+    daemon.cfg.data_dir.mkdir()
+    daemon.store = _RowsStore(_rows())
+    daemon.state.state.clusters["semantic_7"] = ClusterState(
+        cluster_id=7, label=["old"], member_files=["gone1.md", "gone2.md", "gone3.md"],
+    )
+    daemon.state.state.clusters["manual"] = ClusterState(cluster_id=99, member_files=["a.md"])
+
+    asyncio.run(daemon._recluster())
+
+    assert set(daemon.state.state.clusters) == {"semantic_0", "semantic_1", "manual"}
+
+
+def _guard_daemon(tmp_path, monkeypatch, labels_fn):
+    import numpy as np
+
+    import alfred.daemons.surveyor as surveyor_mod
+
+    (tmp_path / "x").mkdir()
+    monkeypatch.setattr(
+        surveyor_mod, "cluster_labels_isolated",
+        lambda vectors, *a, **k: np.array(labels_fn(len(vectors))),
+    )
+    daemon = _make_daemon(tmp_path / "x")
+    daemon.cfg.hdbscan_min_cluster_size = 2
+    daemon.cfg.data_dir.mkdir()
+    daemon.store = _RowsStore(_rows())
+    return daemon
+
+
+def test_recluster_all_noise_keeps_every_cluster(tmp_path, monkeypatch):
+    from alfred.core.models import ClusterState
+
+    daemon = _guard_daemon(tmp_path, monkeypatch, lambda n: [-1] * n)
+    for i in (7, 8):
+        daemon.state.state.clusters[f"semantic_{i}"] = ClusterState(
+            cluster_id=i, label=["keep"], labeled_members="fp",
+            consolidated_chunk_id="synthesis/x.md", member_files=["g1.md", "g2.md", "g3.md"],
+        )
+
+    asyncio.run(daemon._recluster())
+
+    clusters = daemon.state.state.clusters
+    assert set(clusters) == {"semantic_7", "semantic_8"}
+    assert clusters["semantic_7"].label == ["keep"]
+    assert clusters["semantic_7"].consolidated_chunk_id == "synthesis/x.md"
+
+
+def test_recluster_mass_drop_of_labeled_clusters_is_skipped(tmp_path, monkeypatch):
+    from alfred.core.models import ClusterState
+
+    daemon = _guard_daemon(tmp_path, monkeypatch, lambda n: [i // 2 for i in range(n)])
+    for i in range(10, 16):  # 6 labeled, none produced: 100% would be dropped
+        daemon.state.state.clusters[f"semantic_{i}"] = ClusterState(
+            cluster_id=i, label=["keep"], labeled_members="fp", member_files=["g.md"],
+        )
+
+    asyncio.run(daemon._recluster())
+
+    assert all(f"semantic_{i}" in daemon.state.state.clusters for i in range(10, 16))
+
+
+def test_recluster_partial_drop_of_labeled_clusters_still_drops(tmp_path, monkeypatch):
+    from alfred.core.models import ClusterState
+
+    daemon = _guard_daemon(tmp_path, monkeypatch, lambda n: [i // 2 for i in range(n)])
+    clusters = daemon.state.state.clusters
+    clusters["semantic_0"] = ClusterState(cluster_id=0, label=["a"], labeled_members="fp", member_files=["a.md", "b.md"])
+    clusters["semantic_1"] = ClusterState(cluster_id=1, label=["b"], labeled_members="fp", member_files=["c.md", "d.md"])
+    clusters["semantic_9"] = ClusterState(cluster_id=9, label=["c"], labeled_members="fp", member_files=["z.md"])
+    for i in range(20, 30):  # never-labeled leftovers: the migration case
+        clusters[f"semantic_{i}"] = ClusterState(cluster_id=i, member_files=["q.md"])
+
+    asyncio.run(daemon._recluster())
+
+    assert set(clusters) == {"semantic_0", "semantic_1"}
+
+
+def test_recluster_all_noise_keeps_never_labeled_clusters(tmp_path, monkeypatch):
+    """Real state has no labeled clusters yet, so only the empty-clustering
+    guard (not the labeled mass-drop guard) protects this case."""
+    from alfred.core.models import ClusterState
+
+    daemon = _guard_daemon(tmp_path, monkeypatch, lambda n: [-1] * n)
+    for i in (7, 8, 9):
+        daemon.state.state.clusters[f"semantic_{i}"] = ClusterState(
+            cluster_id=i, member_files=["g1.md", "g2.md"],
+        )
+
+    asyncio.run(daemon._recluster())
+
+    assert set(daemon.state.state.clusters) == {"semantic_7", "semantic_8", "semantic_9"}

@@ -468,14 +468,52 @@ class SurveyorDaemon(BaseDaemon):
         for cid, members in cluster_members.items():
             key = f"semantic_{cid}"
             existing = state.clusters.get(key)
-            state.clusters[key] = ClusterState(
-                cluster_id=cid,
-                cluster_type="semantic",
-                label=existing.label if existing else [],
-                member_files=members,
-                last_labeled=existing.last_labeled if existing else "",
-                consolidated_chunk_id=existing.consolidated_chunk_id if existing else "",
-            )
+            if existing is None:
+                state.clusters[key] = ClusterState(
+                    cluster_id=cid,
+                    cluster_type="semantic",
+                    member_files=members,
+                )
+            else:
+                # In place: the label/synthesis bookkeeping rides along, and a
+                # consolidator pass holding this object keeps writing to the
+                # one that gets saved.
+                existing.cluster_id = cid
+                existing.cluster_type = "semantic"
+                existing.member_files = members
+
+        # Drop semantic clusters this pass no longer produced. Left in place
+        # they keep stale members forever: labeled once, synthesized into
+        # overlapping pages, and taking synthesis batch slots by graph degree.
+        # A consolidator pass holding one finds its members by fingerprint
+        # under the new key, or skips it (_live_cluster).
+        live_keys = {f"semantic_{cid}" for cid in cluster_members}
+        stale = [k for k in state.clusters
+                 if k.startswith("semantic_") and k not in live_keys]
+        # An empty or all-noise result (embedder hiccup, degenerate vectors)
+        # would otherwise delete every cluster with its labels and synthesis
+        # pointers. Measure a mass drop only against clusters that already
+        # carry labeled_members: the first pass after the label-churn migration
+        # legitimately drops hundreds of never-labeled, overlapping clusters.
+        labeled_stale = [k for k in stale if state.clusters[k].labeled_members]
+        labeled_total = sum(
+            1 for k, c in state.clusters.items()
+            if k.startswith("semantic_") and c.labeled_members
+        )
+        if not cluster_members:
+            if stale:
+                self.log.warning("surveyor.clusters_drop_skipped",
+                                 reason="empty_clustering", existing=len(stale))
+            stale = []
+        elif labeled_total and len(labeled_stale) > labeled_total * 0.5:
+            self.log.warning("surveyor.clusters_drop_skipped",
+                             reason="mass_drop", dropping=len(labeled_stale),
+                             labeled=labeled_total)
+            stale = []
+        for k in stale:
+            del state.clusters[k]
+        if stale:
+            self.log.info("surveyor.clusters_dropped", count=len(stale))
 
         try:
             from alfred.store.graph import GraphStore
