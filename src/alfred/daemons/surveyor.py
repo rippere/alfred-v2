@@ -490,6 +490,26 @@ class SurveyorDaemon(BaseDaemon):
         live_keys = {f"semantic_{cid}" for cid in cluster_members}
         stale = [k for k in state.clusters
                  if k.startswith("semantic_") and k not in live_keys]
+        # An empty or all-noise result (embedder hiccup, degenerate vectors)
+        # would otherwise delete every cluster with its labels and synthesis
+        # pointers. Measure a mass drop only against clusters that already
+        # carry labeled_members: the first pass after the label-churn migration
+        # legitimately drops hundreds of never-labeled, overlapping clusters.
+        labeled_stale = [k for k in stale if state.clusters[k].labeled_members]
+        labeled_total = sum(
+            1 for k, c in state.clusters.items()
+            if k.startswith("semantic_") and c.labeled_members
+        )
+        if not cluster_members:
+            if stale:
+                self.log.warning("surveyor.clusters_drop_skipped",
+                                 reason="empty_clustering", existing=len(stale))
+            stale = []
+        elif labeled_total and len(labeled_stale) > labeled_total * 0.5:
+            self.log.warning("surveyor.clusters_drop_skipped",
+                             reason="mass_drop", dropping=len(labeled_stale),
+                             labeled=labeled_total)
+            stale = []
         for k in stale:
             del state.clusters[k]
         if stale:

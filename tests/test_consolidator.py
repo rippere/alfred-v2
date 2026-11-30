@@ -486,3 +486,25 @@ def test_label_pass_checkpoints_and_reuses_labels_within_a_pass(tmp_path, monkey
     assert len(calls) == 5  # semantic_dup reused semantic_0's label
     assert daemon.state.state.clusters["semantic_dup"].label == daemon.state.state.clusters["semantic_0"].label
     assert len(saves) >= 3  # checkpoints at 2 and 4, plus the final save
+
+
+def test_live_cluster_fallback_and_duplicate_fingerprints_are_deterministic(tmp_path):
+    daemon = _make_daemon(tmp_path)
+    clusters = daemon.state.state.clusters
+    members = ["learn/a.md", "learn/b.md", "learn/c.md"]
+    clusters["semantic_9"] = ClusterState(cluster_id=9, member_files=list(members))
+    clusters["semantic_2"] = ClusterState(cluster_id=2, member_files=list(reversed(members)))
+    clusters["semantic_5"] = ClusterState(cluster_id=5, member_files=["learn/x.md"])
+    fp = _members_fingerprint(members)
+
+    # the asked-for key wins when it still matches
+    assert daemon._live_cluster("semantic_9", fp) is clusters["semantic_9"]
+    # fallback from a key that moved on: first of the duplicates in sorted order
+    assert daemon._live_cluster("semantic_5", fp) is clusters["semantic_2"]
+    assert daemon._live_cluster("gone", fp) is clusters["semantic_2"]
+    # no cluster holds these members
+    assert daemon._live_cluster("semantic_9", _members_fingerprint(["nope.md"])) is None
+
+    # index follows a rebuilt cluster
+    clusters["semantic_2"] = ClusterState(cluster_id=2, member_files=["learn/y.md"])
+    assert daemon._live_cluster("gone", fp) is clusters["semantic_9"]

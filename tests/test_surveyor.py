@@ -452,3 +452,68 @@ def test_recluster_drops_semantic_clusters_it_no_longer_produces(tmp_path, monke
     asyncio.run(daemon._recluster())
 
     assert set(daemon.state.state.clusters) == {"semantic_0", "semantic_1", "manual"}
+
+
+def _guard_daemon(tmp_path, monkeypatch, labels_fn):
+    import numpy as np
+
+    import alfred.daemons.surveyor as surveyor_mod
+
+    (tmp_path / "x").mkdir()
+    monkeypatch.setattr(
+        surveyor_mod, "cluster_labels_isolated",
+        lambda vectors, *a, **k: np.array(labels_fn(len(vectors))),
+    )
+    daemon = _make_daemon(tmp_path / "x")
+    daemon.cfg.hdbscan_min_cluster_size = 2
+    daemon.cfg.data_dir.mkdir()
+    daemon.store = _RowsStore(_rows())
+    return daemon
+
+
+def test_recluster_all_noise_keeps_every_cluster(tmp_path, monkeypatch):
+    from alfred.core.models import ClusterState
+
+    daemon = _guard_daemon(tmp_path, monkeypatch, lambda n: [-1] * n)
+    for i in (7, 8):
+        daemon.state.state.clusters[f"semantic_{i}"] = ClusterState(
+            cluster_id=i, label=["keep"], labeled_members="fp",
+            consolidated_chunk_id="synthesis/x.md", member_files=["g1.md", "g2.md", "g3.md"],
+        )
+
+    asyncio.run(daemon._recluster())
+
+    clusters = daemon.state.state.clusters
+    assert set(clusters) == {"semantic_7", "semantic_8"}
+    assert clusters["semantic_7"].label == ["keep"]
+    assert clusters["semantic_7"].consolidated_chunk_id == "synthesis/x.md"
+
+
+def test_recluster_mass_drop_of_labeled_clusters_is_skipped(tmp_path, monkeypatch):
+    from alfred.core.models import ClusterState
+
+    daemon = _guard_daemon(tmp_path, monkeypatch, lambda n: [i // 2 for i in range(n)])
+    for i in range(10, 16):  # 6 labeled, none produced: 100% would be dropped
+        daemon.state.state.clusters[f"semantic_{i}"] = ClusterState(
+            cluster_id=i, label=["keep"], labeled_members="fp", member_files=["g.md"],
+        )
+
+    asyncio.run(daemon._recluster())
+
+    assert all(f"semantic_{i}" in daemon.state.state.clusters for i in range(10, 16))
+
+
+def test_recluster_partial_drop_of_labeled_clusters_still_drops(tmp_path, monkeypatch):
+    from alfred.core.models import ClusterState
+
+    daemon = _guard_daemon(tmp_path, monkeypatch, lambda n: [i // 2 for i in range(n)])
+    clusters = daemon.state.state.clusters
+    clusters["semantic_0"] = ClusterState(cluster_id=0, label=["a"], labeled_members="fp", member_files=["a.md", "b.md"])
+    clusters["semantic_1"] = ClusterState(cluster_id=1, label=["b"], labeled_members="fp", member_files=["c.md", "d.md"])
+    clusters["semantic_9"] = ClusterState(cluster_id=9, label=["c"], labeled_members="fp", member_files=["z.md"])
+    for i in range(20, 30):  # never-labeled leftovers: the migration case
+        clusters[f"semantic_{i}"] = ClusterState(cluster_id=i, member_files=["q.md"])
+
+    asyncio.run(daemon._recluster())
+
+    assert set(clusters) == {"semantic_0", "semantic_1"}

@@ -9,6 +9,8 @@ import re
 import time
 import traceback
 from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Iterable
 
 import httpx
 import structlog
@@ -19,6 +21,9 @@ from alfred.core.local_llm import LocalLLMUnavailable, complete
 from alfred.core.provenance import is_daemon_generated
 from alfred.core.vault_ops import vault_create, vault_edit, vault_read
 from alfred.daemons.base import BaseDaemon
+
+if TYPE_CHECKING:
+    from alfred.core.models import ClusterState
 
 log = structlog.get_logger()
 
@@ -197,22 +202,34 @@ class ConsolidatorDaemon(BaseDaemon):
             self.log.info("consolidator.labeled", clusters=labeled, reused=reused)
             await self.save_state()
 
-    def _live_cluster(self, key: str, fingerprint: str):
+    def _live_cluster(self, key: str, fingerprint: str) -> ClusterState | None:
         """The cluster holding exactly these members now, or None.
 
         Looked up at write time, never taken from the start of the pass: the
         surveyor reclusters on the same 30-min cadence while a pass is waiting
         on the model, and a label or synthesis path written into a cluster it
         has since moved on from is written for nobody.
+
+        The same key wins when it still matches. Otherwise the lookup goes
+        through a {fingerprint: key} index, rebuilt only when the cluster set
+        or any member list was replaced (one sha1 per cluster, not per call).
+        Clusters with identical members resolve to the first key in sorted
+        order, so the answer does not depend on dict insertion order.
         """
         clusters = self.state.state.clusters
         cluster = clusters.get(key)
         if cluster is not None and _members_fingerprint(cluster.member_files) == fingerprint:
             return cluster
-        for cluster in clusters.values():
-            if _members_fingerprint(cluster.member_files) == fingerprint:
-                return cluster
-        return None
+        signature = tuple((k, id(c), id(c.member_files)) for k, c in clusters.items())
+        cached = getattr(self, "_fp_index", None)
+        if cached is None or cached[0] != signature:
+            index: dict[str, str] = {}
+            for k in sorted(clusters):
+                index.setdefault(_members_fingerprint(clusters[k].member_files), k)
+            cached = (signature, index)
+            self._fp_index = cached
+        found = cached[1].get(fingerprint)
+        return clusters[found] if found is not None else None
 
     async def _synthesis_pass(self, vault_path) -> None:
         """Synthesize learn/ clusters into synthesis/ pages, ranked by graph centrality."""
@@ -363,7 +380,7 @@ class ConsolidatorDaemon(BaseDaemon):
                 self.log.info("consolidator.synthesized", clusters=synthesized)
             await self.save_state()
 
-    async def _synthesize_cluster(self, cluster, vault_path) -> str | None:
+    async def _synthesize_cluster(self, cluster: ClusterState, vault_path: Path) -> str | None:
         """Build a synthesis/ page from a cluster's learn/ members, then mark them absorbed.
 
         Returns the page's path; "" when the members hold nothing to
@@ -647,9 +664,9 @@ def _label_from_paths(member_files: list[str]) -> str:
     return "/".join(stems) if stems else "unlabeled"
 
 
-def _members_fingerprint(member_files) -> str:
+def _members_fingerprint(member_files: Iterable[str]) -> str:
     """Order-independent identity of a cluster's membership."""
-    return hashlib.sha1("\n".join(sorted(member_files)).encode()).hexdigest()
+    return hashlib.sha1("\n".join(sorted(member_files)).encode(), usedforsecurity=False).hexdigest()
 
 
 def _approx_tokens(text: str) -> int:
