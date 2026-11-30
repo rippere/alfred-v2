@@ -425,3 +425,30 @@ def test_recluster_keeps_the_cluster_object_and_its_bookkeeping(tmp_path, monkey
     # the second pair became a new cluster.
     assert held.member_files == ["a.md", "b.md"]
     assert daemon.state.state.clusters["semantic_1"].member_files == ["c.md", "d.md"]
+
+
+def test_recluster_drops_semantic_clusters_it_no_longer_produces(tmp_path, monkeypatch):
+    """Keys that fall out of the clustering used to linger with stale members
+    forever (1,707 keys for ~830 live clusters in the main vault)."""
+    import numpy as np
+
+    import alfred.daemons.surveyor as surveyor_mod
+    from alfred.core.models import ClusterState
+
+    (tmp_path / "x").mkdir()
+    monkeypatch.setattr(
+        surveyor_mod, "cluster_labels_isolated",
+        lambda vectors, *a, **k: np.array([i // 2 for i in range(len(vectors))]),
+    )
+    daemon = _make_daemon(tmp_path / "x")
+    daemon.cfg.hdbscan_min_cluster_size = 2
+    daemon.cfg.data_dir.mkdir()
+    daemon.store = _RowsStore(_rows())
+    daemon.state.state.clusters["semantic_7"] = ClusterState(
+        cluster_id=7, label=["old"], member_files=["gone1.md", "gone2.md", "gone3.md"],
+    )
+    daemon.state.state.clusters["manual"] = ClusterState(cluster_id=99, member_files=["a.md"])
+
+    asyncio.run(daemon._recluster())
+
+    assert set(daemon.state.state.clusters) == {"semantic_0", "semantic_1", "manual"}

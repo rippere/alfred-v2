@@ -23,6 +23,7 @@ from alfred.daemons.base import BaseDaemon
 log = structlog.get_logger()
 
 CONSOLIDATE_INTERVAL = 1800.0   # run every 30 minutes
+LABEL_SAVE_EVERY = 25            # persist labels this often during a long label pass
 MIN_MEMBERS = 3                  # skip clusters with fewer files
 MAX_MEMBERS_IN_PROMPT = 8        # cap members sent to LLM
 SYNTHESIS_BATCH = 5              # max clusters to synthesize per run
@@ -171,6 +172,11 @@ class ConsolidatorDaemon(BaseDaemon):
                 if text:
                     label = [text]
                     labeled += 1
+                    known[fingerprint] = label
+                    # Checkpoint: the first pass after a deploy is ~50 min, and
+                    # a restart mid-pass must not throw all of it away.
+                    if labeled % LABEL_SAVE_EVERY == 0:
+                        await self.save_state()
 
             live = self._live_cluster(key, fingerprint)
             if live is None:
@@ -368,6 +374,7 @@ class ConsolidatorDaemon(BaseDaemon):
         answers.
         """
         learn_entries: list[tuple[str, str, str]] = []  # (rel_path, name, body)
+        read_failed = 0
         for rel_path in cluster.member_files[:MAX_MEMBERS_IN_PROMPT]:
             try:
                 rec = vault_read(vault_path, rel_path)
@@ -378,10 +385,13 @@ class ConsolidatorDaemon(BaseDaemon):
             except Exception as e:
                 # Member silently missing from the synthesis prompt — the
                 # resulting summary is quietly built from partial input.
+                read_failed += 1
                 record_failure("consolidator.member_read_failed", error=e, path=rel_path)
 
         if not learn_entries:
-            return ""
+            # Nothing readable because reads failed (a mount hiccup): retry next
+            # pass. "" would settle the cluster until its membership changes.
+            return None if read_failed else ""
 
         # Guard: if every source is daemon-generated content, skip synthesis.
         # Synthesizing LLM output produces compounding noise, not knowledge.

@@ -20,7 +20,6 @@ import asyncio
 from pathlib import Path
 
 import httpx
-import pytest
 from structlog.testing import capture_logs
 
 from alfred.config import AlfredConfig
@@ -438,3 +437,52 @@ def test_fit_to_budget_keeps_short_bodies_whole():
     marker = _approx_tokens("\n[…truncated]")
     assert sum(_approx_tokens(body) for _, _, body in fitted) <= 1_000 + 2 * marker
     assert fitted[1][2].endswith("[…truncated]") and fitted[2][2].endswith("[…truncated]")
+
+
+def test_unreadable_members_retry_instead_of_settling(tmp_path, monkeypatch):
+    """A transient read failure on every member must not mark the cluster as
+    synthesized: "" settles it until membership changes, None retries."""
+    import alfred.daemons.consolidator as cons
+
+    daemon = _make_daemon(tmp_path)
+    cluster = ClusterState(cluster_id=1, label=["x"], member_files=["learn/a.md", "learn/b.md", "learn/c.md"])
+
+    def _boom(*_a, **_k):
+        raise OSError("mount hiccup")
+
+    monkeypatch.setattr(cons, "vault_read", _boom)
+    assert asyncio.run(daemon._synthesize_cluster(cluster, tmp_path / "vault")) is None
+
+
+def test_label_pass_checkpoints_and_reuses_labels_within_a_pass(tmp_path, monkeypatch):
+    """The first pass after deploy labels ~690 clusters over ~50 min: it must
+    save as it goes, and two keys with the same members cost one call."""
+    import alfred.daemons.consolidator as cons
+
+    daemon = _make_daemon(tmp_path)
+    monkeypatch.setattr(cons, "LABEL_SAVE_EVERY", 2)
+    for i in range(5):
+        daemon.state.state.clusters[f"semantic_{i}"] = ClusterState(
+            cluster_id=i, member_files=[f"learn/{i}-{j}.md" for j in range(3)],
+        )
+    daemon.state.state.clusters["semantic_dup"] = ClusterState(
+        cluster_id=9, member_files=[f"learn/0-{j}.md" for j in range(3)],
+    )
+    calls: list[int] = []
+
+    async def _fake_label(members, vault_path):
+        calls.append(1)
+        return f"label {len(calls)}"
+
+    saves: list[int] = []
+
+    async def _count_save():
+        saves.append(1)
+
+    monkeypatch.setattr(daemon, "_label_cluster", _fake_label)
+    monkeypatch.setattr(daemon, "save_state", _count_save)
+    asyncio.run(daemon._label_pass(tmp_path / "vault"))
+
+    assert len(calls) == 5  # semantic_dup reused semantic_0's label
+    assert daemon.state.state.clusters["semantic_dup"].label == daemon.state.state.clusters["semantic_0"].label
+    assert len(saves) >= 3  # checkpoints at 2 and 4, plus the final save

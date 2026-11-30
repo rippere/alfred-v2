@@ -482,6 +482,19 @@ class SurveyorDaemon(BaseDaemon):
                 existing.cluster_type = "semantic"
                 existing.member_files = members
 
+        # Drop semantic clusters this pass no longer produced. Left in place
+        # they keep stale members forever: labeled once, synthesized into
+        # overlapping pages, and taking synthesis batch slots by graph degree.
+        # A consolidator pass holding one finds its members by fingerprint
+        # under the new key, or skips it (_live_cluster).
+        live_keys = {f"semantic_{cid}" for cid in cluster_members}
+        stale = [k for k in state.clusters
+                 if k.startswith("semantic_") and k not in live_keys]
+        for k in stale:
+            del state.clusters[k]
+        if stale:
+            self.log.info("surveyor.clusters_dropped", count=len(stale))
+
         try:
             from alfred.store.graph import GraphStore
             graph = GraphStore(self.cfg.graph_path)
