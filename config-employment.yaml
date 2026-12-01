@@ -5,8 +5,40 @@ vault:
 
 data_dir: ./data-employment
 
-# Pinned, not inherited: this vault's embedding and LLM calls must stay on this
-# machine's Ollama. A loopback IP literal (not "localhost") so name resolution
-# can't move it, and so the meta server's local_only check accepts it.
+# Betson carve-out: embeddings (ollama:) never leave benderman, and neither do
+# completions unless this file opts in. The ollama: URL and models are pinned
+# here, so nothing config-base.yaml says about llm or ollama can move them.
+# The meta MCP server loads this file too.
+#
+# local_only makes AlfredConfig.load() refuse any ollama URL that is not
+# http://127.0.0.1|localhost|[::1]:11434, any Ollama cloud model name
+# (*cloud, *:cloud), and llm.api other than ollama unless llm.allow_spark is
+# true here. Before each Ollama send the local Ollama is also asked
+# (/api/show) whether the model runs remotely, which catches a cloud model
+# behind a local alias. The loader also treats this file (by name) and
+# /mnt/external/vault-employment (by path) as local-only when the flag is
+# missing, so deleting a line here fails closed.
+#
+# Spark (Ben, 2026-11-30): this vault MAY send completions to the Spark, but
+# only by changing the llm: block below to
+#   llm: {api: openai, allow_spark: true, base_url: "", model: ""}
+# (blank base_url/model = SPARK_BASE_URL / SPARK_MODEL; must be https *.ts.net).
+# Even then, text naming betson-gameroom-twin or /mnt/external/Employment
+# stays on the local Ollama per call, and any Spark failure or timeout falls
+# back to it. Embeddings stay local regardless.
+#
+# The models are today's fleet models, copied rather than inherited so that a
+# model named in config-base.yaml cannot reach this vault. When the fleet
+# changes local models, change them here too. llm.model is blank on purpose:
+# blank means this file's ollama.llm_model.
+local_only: true
+
 ollama:
   base_url: http://127.0.0.1:11434
+  embed_model: nomic-embed-text
+  llm_model: orcarouter/Qwen3.8-27B-Uncensored:q5_K_M
+
+llm:
+  api: ollama
+  base_url: http://127.0.0.1:11434
+  model: ""

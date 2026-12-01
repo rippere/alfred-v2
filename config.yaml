@@ -5,6 +5,16 @@ vault:
 
 data_dir: ./data
 
+# Completions stay on the local Ollama (as config-base.yaml also says). To
+# move this vault to the Spark, change api to openai and leave base_url/model
+# blank (SPARK_BASE_URL / SPARK_MODEL). Twin/Employment-provenance text then
+# still goes to the local Ollama per call, and a Spark failure falls back to it.
+# Blank base_url/model mean the ollama: block, as they do in the base.
+llm:
+  api: ollama
+  base_url: ""
+  model: ""
+
 # Explicit clustering tuning for the main vault (matches current defaults but
 # pinned deliberately — this is the largest vault and recluster cost is real).
 surveyor:
