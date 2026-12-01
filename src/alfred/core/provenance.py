@@ -13,6 +13,9 @@ new marker) now needs exactly one edit here.
 """
 from __future__ import annotations
 
+import re
+from urllib.parse import unquote
+
 # Vault directories whose contents are produced by daemons.
 DAEMON_OUTPUT_PREFIXES: tuple[str, ...] = ("learn/", "topic/", "synthesis/")
 
@@ -68,20 +71,59 @@ def has_twin_provenance(*texts: str | None) -> bool:
 # exception under /mnt/external/Employment is kept local too.
 SPARK_DENY_MARKERS: tuple[str, ...] = (
     "/mnt/external/employment",
+    "employment/betson",
     "betson-gameroom-twin",
     "betson_gameroom_twin",
     "betson-it-review",
+    # Betson project names that can appear without a path.
+    "betson-arcade-floorplan-optimizer",
+    "gameroom-maintenance-app",
+    "betson-wizard-review",
 )
+
+_MAX_DECODE_ROUNDS = 10
+
+
+def _normalized_variants(text: str) -> list[str]:
+    """Forms of text to match: URL-decoded to a fixed point, slash-normalized,
+    lowercased, plus a variant with '-' read as '/' (Claude project dir names
+    such as -mnt-external-Employment-...). Raises ValueError if decoding does
+    not settle."""
+    cur = text
+    for _ in range(_MAX_DECODE_ROUNDS):
+        nxt = unquote(cur, errors="strict")
+        if nxt == cur:
+            break
+        cur = nxt
+    else:
+        raise ValueError("url-decoding did not converge")
+    cur = cur.replace("\\", "/").lower()
+    cur = re.sub(r"/{2,}", "/", cur)
+    dashed = re.sub(r"/{2,}", "/", cur.replace("-", "/"))
+    return [cur, dashed]
 
 
 def must_stay_off_spark(*texts: str | None) -> bool:
-    """True if any text names twin data or a /mnt/external/Employment path."""
-    return any(
-        marker in text.lower()
-        for text in texts
-        if text
-        for marker in SPARK_DENY_MARKERS
-    )
+    """True if any text names twin/Betson data or a /mnt/external/Employment path.
+
+    Matching is on normalized text (see _normalized_variants). Fails closed:
+    text that cannot be decoded counts as must-stay-off.
+    """
+    for text in texts:
+        if not text:
+            continue
+        try:
+            variants = _normalized_variants(text)
+        except (ValueError, UnicodeError):
+            return True
+        for v in variants:
+            for marker in SPARK_DENY_MARKERS:
+                if marker in v:
+                    return True
+                # Dash-for-slash variant: compare against a slash form of the marker.
+                if v is variants[1] and marker.replace("-", "/") in v:
+                    return True
+    return False
 
 
 def is_daemon_generated(

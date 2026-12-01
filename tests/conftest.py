@@ -21,6 +21,15 @@ def _fresh_ollama_guard():
     ollama_guard.reset()
 
 
+@pytest.fixture(autouse=True)
+def _fresh_spark_breaker():
+    from alfred.core import local_llm
+
+    local_llm.reset_spark_breaker()
+    yield
+    local_llm.reset_spark_breaker()
+
+
 class FakeOllama:
     """A real HTTP server on 127.0.0.1 that answers like Ollama.
 
