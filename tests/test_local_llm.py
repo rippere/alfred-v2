@@ -583,3 +583,100 @@ def test_default_ollama_record_has_no_route_field(monkeypatch):
     assert "route" not in rec
     assert rec["endpoint"] == "http://localhost:11434/api/chat"
 
+
+
+# --- Spark circuit breaker ----------------------------------------------------
+class _Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    c = _Clock()
+    monkeypatch.setattr(local_llm, "_clock", c)
+    return c
+
+
+def _call():
+    return complete("s", "u", base_url=SPARK, model="m", api="openai", **FALLBACK)
+
+
+def test_circuit_opens_after_three_failures_and_skips_the_spark(monkeypatch, clock):
+    seen = _fake_openai_server(monkeypatch, lambda req: httpx.Response(503, json={}))
+    _capture_ollama(monkeypatch, content="LOCAL")
+    for _ in range(3):
+        assert _call() == "LOCAL"
+    assert len(seen) == 3
+    assert _call() == "LOCAL"
+    assert len(seen) == 3  # skipped, Spark not contacted
+    assert [r["route"] for r in _meter_lines()][-2:] == ["ollama-fallback", "spark-open-circuit"]
+
+
+def test_circuit_closes_after_ten_minutes_and_success_resets(monkeypatch, clock):
+    state = {"ok": False}
+    seen = _fake_openai_server(
+        monkeypatch,
+        lambda req: _chat_response("SPARK") if state["ok"] else httpx.Response(503, json={}))
+    _capture_ollama(monkeypatch, content="LOCAL")
+    for _ in range(3):
+        _call()
+    clock.t += 599
+    assert _call() == "LOCAL" and len(seen) == 3
+    clock.t += 2  # past 600s
+    state["ok"] = True
+    assert _call() == "SPARK" and len(seen) == 4
+    # a success reset the count: two more failures do not reopen it
+    state["ok"] = False
+    _call(); _call()
+    state["ok"] = True
+    assert _call() == "SPARK"
+
+
+def test_half_open_failure_reopens_immediately(monkeypatch, clock):
+    seen = _fake_openai_server(monkeypatch, lambda req: httpx.Response(503, json={}))
+    _capture_ollama(monkeypatch)
+    for _ in range(3):
+        _call()
+    clock.t += 601
+    _call()  # probe fails
+    assert len(seen) == 4
+    _call()
+    assert len(seen) == 4  # open again
+
+
+def test_success_between_failures_keeps_the_circuit_closed(monkeypatch, clock):
+    answers = iter([False, False, True, False, False])
+    seen = _fake_openai_server(
+        monkeypatch,
+        lambda req: httpx.Response(503, json={}) if not next(answers) else _chat_response("S"))
+    _capture_ollama(monkeypatch)
+    for _ in range(5):
+        _call()
+    assert len(seen) == 5
+
+
+def test_open_circuit_without_a_fallback_still_tries_the_spark(monkeypatch, clock):
+    seen = _fake_openai_server(monkeypatch, lambda req: httpx.Response(503, json={}))
+    _capture_ollama(monkeypatch)
+    for _ in range(3):
+        _call()
+    with pytest.raises(LocalLLMUnavailable):
+        complete("s", "u", base_url=SPARK, model="m", api="openai")
+    assert len(seen) == 4
+
+
+def test_circuit_is_thread_safe(monkeypatch, clock):
+    import threading
+
+    for _ in range(300):
+        local_llm._spark_failed()
+    assert local_llm._spark_circuit_open()
+    local_llm.reset_spark_breaker()
+    ts = [threading.Thread(target=local_llm._spark_failed) for _ in range(3)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert local_llm._spark_circuit_open()

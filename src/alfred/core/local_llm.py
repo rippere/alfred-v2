@@ -32,6 +32,8 @@ from __future__ import annotations
 
 import json as _json
 import re
+import threading
+import time
 from collections.abc import Iterable
 
 import httpx
@@ -44,6 +46,51 @@ from alfred.core.ollama_guard import ModelCheckFailed, check_model_runs_here
 from alfred.core.provenance import must_stay_off_spark
 
 log = structlog.get_logger()
+
+
+# Spark circuit breaker: after this many consecutive Spark failures/timeouts,
+# skip the Spark (straight to Ollama) for the cool-off. complete() runs in
+# to_thread, so state is lock-guarded. _clock is the test seam.
+SPARK_BREAKER_THRESHOLD = 3
+SPARK_BREAKER_COOLOFF_S = 600.0
+_clock = time.monotonic
+_breaker_lock = threading.Lock()
+_breaker_failures = 0
+_breaker_open_until = 0.0
+
+
+def reset_spark_breaker() -> None:
+    global _breaker_failures, _breaker_open_until
+    with _breaker_lock:
+        _breaker_failures = 0
+        _breaker_open_until = 0.0
+
+
+def _spark_circuit_open() -> bool:
+    global _breaker_failures, _breaker_open_until
+    with _breaker_lock:
+        if not _breaker_open_until:
+            return False
+        if _clock() < _breaker_open_until:
+            return True
+        # Cool-off over: half-open. One more failure re-trips immediately.
+        _breaker_open_until = 0.0
+        _breaker_failures = SPARK_BREAKER_THRESHOLD - 1
+        return False
+
+
+def _spark_succeeded() -> None:
+    global _breaker_failures
+    with _breaker_lock:
+        _breaker_failures = 0
+
+
+def _spark_failed() -> None:
+    global _breaker_failures, _breaker_open_until
+    with _breaker_lock:
+        _breaker_failures += 1
+        if _breaker_failures >= SPARK_BREAKER_THRESHOLD:
+            _breaker_open_until = _clock() + SPARK_BREAKER_COOLOFF_S
 
 
 class LocalLLMUnavailable(RuntimeError):
@@ -215,15 +262,22 @@ def complete(
         log.info("local_llm.kept_off_spark", caller=who)
         return _fallback("ollama-guard")
 
+    if has_fallback and _spark_circuit_open():
+        log.info("local_llm.spark_circuit_open", caller=who)
+        return _fallback("spark-open-circuit")
+
     try:
-        return _complete_openai(
+        result = _complete_openai(
             messages if system else messages[1:],
             base_url=base_url, model=model, api_key_env=api_key_env,
             json_mode=json_mode, schema=schema, max_tokens=max_tokens,
             timeout=min(timeout, spark_timeout) if spark_timeout else timeout,
             who=who, phash=phash, prompt_chars=prompt_chars,
         )
+        _spark_succeeded()
+        return result
     except LocalLLMUnavailable as e:
+        _spark_failed()
         if not has_fallback:
             raise
         log.warning("local_llm.spark_fallback", caller=who, error=str(e)[:300])
