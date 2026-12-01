@@ -97,10 +97,21 @@ def _normalized_variants(text: str) -> list[str]:
         cur = nxt
     else:
         raise ValueError("url-decoding did not converge")
-    cur = cur.replace("\\", "/").lower()
-    cur = re.sub(r"/{2,}", "/", cur)
-    dashed = re.sub(r"/{2,}", "/", cur.replace("-", "/"))
+    cur = _collapse_path_segments(cur.replace("\\", "/").lower())
+    dashed = _collapse_path_segments(cur.replace("-", "/"))
     return [cur, dashed]
+
+
+def _collapse_path_segments(s: str) -> str:
+    """Collapse '//' runs, drop '/./' segments and resolve 'x/../' so that
+    /mnt/external/./Employment and /mnt/external/Projects/../Employment match."""
+    prev = None
+    while prev != s:
+        prev = s
+        s = re.sub(r"/{2,}", "/", s)
+        s = re.sub(r"/\.(?=/)", "", s)
+        s = re.sub(r"/[^/\s.][^/\s]*/\.\.(?=/|$)", "", s)
+    return s
 
 
 def must_stay_off_spark(*texts: str | None) -> bool:
