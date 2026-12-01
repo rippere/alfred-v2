@@ -30,3 +30,7 @@ query_timing.txt
 
 # Out-of-band MCP venv (fastmcp 4.x); never synced from uv.lock
 .venv-mcp/
+
+# Local migration leftovers (July 2026)
+.trash-migration/
+backup-20260807/
