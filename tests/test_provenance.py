@@ -154,3 +154,18 @@ def test_spark_deny_bypasses_are_blocked(text):
 ])
 def test_ordinary_text_stays_spark_eligible(text):
     assert must_stay_off_spark(text) is False
+
+
+@pytest.mark.parametrize("text", [
+    "/mnt/external/./Employment/x",
+    "/mnt/external/Projects/../Employment/notes.md",
+    "/mnt/./external/././Employment",
+    "-mnt-external-.-Employment-x",
+])
+def test_spark_deny_dot_segments_are_blocked(text):
+    assert must_stay_off_spark(text) is True
+
+
+@pytest.mark.parametrize("text", ["see ./README.md", "../config.yaml", "/mnt/external/Projects/x/../y"])
+def test_dot_segments_alone_stay_eligible(text):
+    assert must_stay_off_spark(text) is False
