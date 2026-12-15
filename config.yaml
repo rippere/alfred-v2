@@ -11,3 +11,8 @@ surveyor:
   hdbscan_min_cluster_size: 2
   hdbscan_min_samples: 1
   embed_dims: 768
+
+# 2026-12-15 (Ben): learning stays OFF until its output goes to a review queue first: the backlog since
+# 2026-08 must be reviewed, not written straight into topic pages. Flip back to "scheduled" only then.
+distiller:
+  mode: on_demand
