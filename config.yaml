@@ -2,6 +2,15 @@
 # keys here override the base (deep merge, this file wins).
 vault:
   path: /mnt/external/obsidian-vault
+  # 2026-12-15 (Ben): index wiki/ here too (25 deep-research reports). The base list excluded it with no
+  # recorded reason; config-content.yaml already indexes its own wiki/. Lists replace the base wholesale,
+  # so this is the base list minus "wiki".
+  ignore_dirs:
+    - inbox
+    - _archived
+    - _templates
+    - _bases
+    - .obsidian
 
 data_dir: ./data
 
