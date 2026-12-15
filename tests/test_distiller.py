@@ -212,3 +212,5 @@ def test_unwrap_learnings_accepts_object_wrapping_a_list():
     assert _unwrap_learnings({}) == []
     assert _unwrap_learnings({"a": [item], "b": [item]}) is None
     assert _unwrap_learnings("nope") is None
+    assert _unwrap_learnings(item) == [item]  # one bare learning object: NOT its tags list
+    assert _unwrap_learnings({"tags": ["x", "y"]}) is None  # a list of strings is not learnings

@@ -92,18 +92,21 @@ def _unwrap_learnings(value: object) -> list | None:
     """The reply's list of learnings, or None.
 
     Ollama's ``json_mode`` constrains output to a JSON *object*, never a bare
-    array, so the model answers ``{"patterns": [...]}`` / ``{"learnings": [...]}``
-    even though the prompt asks for an array. Until 2026-12-15 anything but a bare
+    array: the model answers with ONE learning object (``{"title", "body", "tags"}``,
+    the commonest reply) or a wrapper (``{"patterns": [...]}``), even though the prompt
+    asks for an array. Until 2026-12-15 anything but a bare
     list returned 0 silently: learned=0 on every sweep since 2026-08-20.
     """
     if isinstance(value, list):
         return value
     if isinstance(value, dict):
-        lists = [v for v in value.values() if isinstance(v, list)]
-        if len(lists) == 1:
-            return lists[0]
         if not value:
             return []
+        if "title" in value and "body" in value:  # one learning, unwrapped (the commonest reply)
+            return [value]
+        lists = [v for v in value.values() if isinstance(v, list) and all(isinstance(i, dict) for i in v)]
+        if len(lists) == 1:
+            return lists[0]
     return None
 
 _EXTRACT_SYSTEM = """\
