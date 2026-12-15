@@ -199,3 +199,16 @@ def test_tick_exception_is_caught_and_logged_not_propagated(tmp_path, monkeypatc
               and e.get("event") == "distiller.tick_error"]
     assert len(errors) == 1
     assert "simulated distiller sweep failure" in errors[0]["error"]
+
+
+
+# 2026-12-15: Ollama json_mode returns an object wrapping the list; it was dropped silently.
+def test_unwrap_learnings_accepts_object_wrapping_a_list():
+    from alfred.daemons.distiller import _unwrap_learnings
+    item = {"title": "t", "body": "b", "tags": ["x"]}
+    assert _unwrap_learnings([item]) == [item]
+    assert _unwrap_learnings({"patterns": [item]}) == [item]
+    assert _unwrap_learnings({"learnings": []}) == []
+    assert _unwrap_learnings({}) == []
+    assert _unwrap_learnings({"a": [item], "b": [item]}) is None
+    assert _unwrap_learnings("nope") is None

@@ -87,6 +87,25 @@ _TAG_CANONICAL: dict[str, str] = {
 }
 
 
+
+def _unwrap_learnings(value: object) -> list | None:
+    """The reply's list of learnings, or None.
+
+    Ollama's ``json_mode`` constrains output to a JSON *object*, never a bare
+    array, so the model answers ``{"patterns": [...]}`` / ``{"learnings": [...]}``
+    even though the prompt asks for an array. Until 2026-12-15 anything but a bare
+    list returned 0 silently: learned=0 on every sweep since 2026-08-20.
+    """
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        lists = [v for v in value.values() if isinstance(v, list)]
+        if len(lists) == 1:
+            return lists[0]
+        if not value:
+            return []
+    return None
+
 _EXTRACT_SYSTEM = """\
 You are a personal knowledge distiller. Read vault records and extract the most \
 reusable, transferable insights or lessons — things worth remembering and reviewing later.
@@ -257,8 +276,11 @@ class DistillerDaemon(BaseDaemon):
         try:
             learnings = json.loads(raw)
         except json.JSONDecodeError:
+            self.log.warning("distiller.reply_unparseable", path=rel_path, head=raw[:120])
             return 0
-        if not isinstance(learnings, list):
+        learnings = _unwrap_learnings(learnings)
+        if learnings is None:
+            self.log.warning("distiller.reply_not_a_list", path=rel_path, head=raw[:120])
             return 0
 
         state = self.state.state
