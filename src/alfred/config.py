@@ -227,6 +227,13 @@ class AlfredConfig:
     # Consolidator
     consolidator_min_interval_s: int = 1800
 
+    # Curator: inbox files tagged `<!-- alfred:source TAG -->` with a TAG listed
+    # here are transient alerts — archived to inbox/processed/ without
+    # classification or vault record creation.
+    curator_transient_sources: list[str] = field(
+        default_factory=lambda: ["alfred_watchdog", "lancedb_quarantine"]
+    )
+
     # Synthesis runs on the local model (ollama_llm_model above). The former
     # anthropic_model / openrouter_model keys were removed with the cloud chain.
 

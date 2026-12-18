@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -44,6 +45,9 @@ Note content:
 ---
 {content}
 ---"""
+
+
+_SOURCE_TAG_RE = re.compile(r"<!--\s*alfred:source\s+(\S+?)\s*-->")
 
 
 def _json_default(obj):
@@ -119,6 +123,21 @@ class CuratorDaemon(BaseDaemon):
                 self.log.warning("curator.ingest_error", path=rel_str, error=str(e))
 
     async def _ingest_file(self, inbox_file: Path, processed_dir: Path, content_hash: str) -> bool:
+        transient = set(getattr(self.cfg, "curator_transient_sources", None) or ())
+        if transient:
+            try:
+                raw_text = inbox_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                raw_text = ""
+            m = _SOURCE_TAG_RE.search(raw_text)
+            if m and m.group(1) in transient:
+                dest = processed_dir / inbox_file.name
+                if dest.exists():
+                    dest = processed_dir / f"{inbox_file.stem}.{content_hash}{inbox_file.suffix}"
+                inbox_file.rename(dest)
+                self.log.info("curator.transient_archived", source=inbox_file.name, tag=m.group(1))
+                return True
+
         try:
             post = frontmatter.load(str(inbox_file))
             fm = dict(post.metadata)
