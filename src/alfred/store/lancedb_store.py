@@ -13,6 +13,7 @@ import ctypes
 import fcntl
 import gc
 import os
+import re
 import shutil
 import sys
 from datetime import datetime, timedelta
@@ -64,6 +65,8 @@ def _release_freed_memory() -> None:
 
 # Re-export SearchHit from the shared types module so importers don't have to change.
 from alfred.store.types import SearchHit, representative_chunks  # noqa: F401
+
+_RECORD_TYPE_RE = re.compile(r"[a-z][a-z-]*")
 
 # ANN probe settings for the IVF_PQ index that scripts/compact_vault.py
 # maintains on the vector column. Without an index every query flat-scans all
@@ -571,19 +574,39 @@ class LanceDBStore:
         sparse_vec: dict[int, float],
         top_k: int = 8,
         include_inbox: bool = False,
+        record_types: list[str] | None = None,
     ) -> list[SearchHit]:
         """Dense cosine search — retrieval on this backend is dense-only.
 
         ``sparse_vec`` is accepted for interface parity with MilvusStore but
         ignored: no sparse/BM25 component contributes to this ranking.  BM25
         is used only by the QueryEngine's separate ``bm25_only`` offline path.
+
+        ``record_types``, when given, restricts results to those record types
+        via a prefilter (applied before the ANN limit).  Each type must match
+        ``^[a-z][a-z-]*$``; anything else raises ``ValueError``.
         """
-        results = (
+        where_clause: str | None = None
+        if record_types is not None:
+            for rt in record_types:
+                if not isinstance(rt, str) or not _RECORD_TYPE_RE.fullmatch(rt):
+                    raise ValueError(f"invalid record_type: {rt!r}")
+            if not record_types:
+                return []
+            quoted = ", ".join(f"'{rt}'" for rt in record_types)
+            where_clause = f"record_type IN ({quoted})"
+
+        query = (
             self._tbl
             .search(dense_vec, vector_column_name="vector")
             .metric("cosine")
             .nprobes(SEARCH_NPROBES)
             .refine_factor(SEARCH_REFINE_FACTOR)
+        )
+        if where_clause is not None:
+            query = query.where(where_clause, prefilter=True)
+        results = (
+            query
             .limit(top_k * 3)
             .select(["id", "record_type", "name", "_distance"])
             .to_list()
