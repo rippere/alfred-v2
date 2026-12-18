@@ -234,6 +234,19 @@ class AlfredConfig:
         default_factory=lambda: ["alfred_watchdog", "lancedb_quarantine"]
     )
 
+    # Health thresholds (alfred.core.health). Dataclass defaults only — not
+    # read from YAML. A check is YELLOW at >= *_yellow and RED at >= *_red
+    # (janitor sweep age: strictly greater than).
+    health_lancedb_versions_yellow: int = 500
+    health_lancedb_versions_red: int = 2000
+    health_log_bytes_yellow: int = 50 * 1024 * 1024
+    health_log_bytes_red: int = 100 * 1024 * 1024
+    # Janitor sweeps hourly; 26 h tolerates a missed deep cycle plus slack.
+    health_janitor_age_h_yellow: float = 2.0
+    health_janitor_age_h_red: float = 26.0
+    health_inbox_backlog_yellow: int = 20
+    health_inbox_backlog_red: int = 100
+
     # Synthesis runs on the local model (ollama_llm_model above). The former
     # anthropic_model / openrouter_model keys were removed with the cloud chain.
 
