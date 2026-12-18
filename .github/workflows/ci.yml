@@ -1,0 +1,33 @@
+name: CI
+
+# Minimal CI (factory PLAN P3.5): the test suite on every PR and on pushes to
+# master/next. Needs no secrets; fork PRs run with a read-only token and none.
+on:
+  push:
+    branches: [master, next]
+  pull_request:
+    branches: [master, next]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Tests (Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --frozen --extra dev --extra embed --python 3.12
+      - name: Pytest
+        run: uv run --frozen pytest -q -p no:cacheprovider
