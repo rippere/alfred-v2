@@ -110,7 +110,8 @@ BASE_IGNORE_DIRS = ["inbox", "wiki", "_archived", "_templates", "_bases", ".obsi
 EXPECTED: dict[str, dict[str, object]] = {
     "config.yaml": {
         "vault_path": Path("/mnt/external/obsidian-vault"),
-        "ignore_dirs": BASE_IGNORE_DIRS,           # from base
+        # Wholesale replacement since #35: the base list minus "wiki" (wiki/ is indexed)
+        "ignore_dirs": [d for d in BASE_IGNORE_DIRS if d != "wiki"],
         "api_max_calls_per_day": 500,              # from base
         "api_warn_at_calls": 400,
         "janitor_sweep_interval_s": 14400,         # from base
@@ -196,7 +197,10 @@ def test_real_config_loads_with_expected_effective_values(config_name):
 
     # Fleet-wide invariants every vault must inherit (base or dataclass default)
     assert cfg.vector_store == "lancedb"
-    assert cfg.distiller_mode == "scheduled"          # from config-base.yaml
+    # from config-base.yaml, except the main vault: Ben set it on_demand 2026-12-15 until the
+    # distiller's output goes through a review queue (see config.yaml)
+    expected_mode = "on_demand" if config_name == "config.yaml" else "scheduled"
+    assert cfg.distiller_mode == expected_mode
     assert cfg.janitor_dedup_enabled is False         # gated until dry-run tested
     assert cfg.ollama_llm_model == QWEN_MODEL
     assert cfg.ollama_embed_model == "nomic-embed-text"
