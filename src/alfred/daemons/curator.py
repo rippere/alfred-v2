@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -46,14 +47,26 @@ Note content:
 ---"""
 
 
+_SOURCE_TAG_RE = re.compile(r"<!--\s*alfred:source\s+(\S+?)\s*-->")
+
+
 def _json_default(obj):
     if isinstance(obj, (date, datetime)):
         return obj.isoformat()
     raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
 
 
+_GIVE_UP_AFTER = 3
+
+
 class CuratorDaemon(BaseDaemon):
     name = "curator"
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # Consecutive non-ingest outcomes (no classification / unknown type)
+        # per inbox file+content. LocalLLMUnavailable never counts.
+        self._skip_counts: dict[str, int] = {}
 
     async def run(self) -> None:
         self.log.info("curator.start")
@@ -103,6 +116,13 @@ class CuratorDaemon(BaseDaemon):
                 ingested = await self._ingest_file(md_file, processed_dir, content_hash)
                 if ingested:
                     state.curator_processed[process_key] = datetime.now(timezone.utc).isoformat()
+                    self._skip_counts.pop(process_key, None)
+                else:
+                    count = self._skip_counts.get(process_key, 0) + 1
+                    self._skip_counts[process_key] = count
+                    if count >= _GIVE_UP_AFTER:
+                        self._give_up(md_file, inbox_path, content_hash, rel_str, count)
+                        self._skip_counts.pop(process_key, None)
             except LocalLLMUnavailable as e:
                 # Abandon the whole tick, not just this file. The backend is down
                 # for everyone, so continuing would retry it once per inbox entry
@@ -118,7 +138,37 @@ class CuratorDaemon(BaseDaemon):
             except Exception as e:
                 self.log.warning("curator.ingest_error", path=rel_str, error=str(e))
 
+    def _give_up(self, md_file: Path, inbox_path: Path, content_hash: str, rel_str: str, count: int) -> None:
+        """Park a file that repeatedly failed to classify in inbox/unclassified/ (never delete)."""
+        unclassified_dir = inbox_path / "unclassified"
+        unclassified_dir.mkdir(exist_ok=True)
+        dest = unclassified_dir / md_file.name
+        if dest.exists():
+            dest = unclassified_dir / f"{md_file.stem}.{content_hash}{md_file.suffix}"
+        md_file.rename(dest)
+        self.log.warning(
+            "curator.gave_up",
+            path=rel_str,
+            moved_to=str(dest.relative_to(self.cfg.vault_path)).replace("\\", "/"),
+            attempts=count,
+        )
+
     async def _ingest_file(self, inbox_file: Path, processed_dir: Path, content_hash: str) -> bool:
+        transient = set(getattr(self.cfg, "curator_transient_sources", None) or ())
+        if transient:
+            try:
+                raw_text = inbox_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                raw_text = ""
+            m = _SOURCE_TAG_RE.search(raw_text)
+            if m and m.group(1) in transient:
+                dest = processed_dir / inbox_file.name
+                if dest.exists():
+                    dest = processed_dir / f"{inbox_file.stem}.{content_hash}{inbox_file.suffix}"
+                inbox_file.rename(dest)
+                self.log.info("curator.transient_archived", source=inbox_file.name, tag=m.group(1))
+                return True
+
         try:
             post = frontmatter.load(str(inbox_file))
             fm = dict(post.metadata)
