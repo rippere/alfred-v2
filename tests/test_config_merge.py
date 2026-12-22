@@ -181,7 +181,9 @@ EXPECTED_DATA_DIR = {
 
 
 @pytest.mark.parametrize("config_name", sorted(EXPECTED))
-def test_real_config_loads_with_expected_effective_values(config_name):
+def test_real_config_loads_with_expected_effective_values(config_name, monkeypatch):
+    # The Spark vaults take their URL from SPARK_BASE_URL; the repo never names the host.
+    monkeypatch.setenv("SPARK_BASE_URL", "https://spark.test.ts.net:8000/v1")
     src = REPO_ROOT / config_name
     assert src.exists(), f"{config_name} missing from repo root"
 
@@ -201,6 +203,7 @@ def test_real_config_loads_with_expected_effective_values(config_name):
     # distiller's output goes through a review queue (see config.yaml)
     expected_mode = "on_demand" if config_name == "config.yaml" else "scheduled"
     assert cfg.distiller_mode == expected_mode
+    assert cfg.distiller_max_files_per_sweep == 200
     assert cfg.janitor_dedup_enabled is False         # gated until dry-run tested
     assert cfg.ollama_llm_model == QWEN_MODEL
     assert cfg.ollama_embed_model == "nomic-embed-text"
