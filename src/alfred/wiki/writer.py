@@ -116,8 +116,7 @@ class WikiWriter:
             data = complete_json(
                 "You extract structured facts about an entity from source documents.",
                 prompt,
-                base_url=self.cfg.ollama_base_url,
-                model=self.cfg.ollama_llm_model,
+                **self.cfg.llm,
                 max_tokens=512,
             )
         except LocalLLMUnavailable as e:

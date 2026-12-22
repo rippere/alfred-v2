@@ -89,7 +89,8 @@ def compute_brief_hash(entity_rel_path: str, brief_text: str) -> str:
 
 
 def _call_llm(
-    entity: EntityMatch, context: str, *, base_url: str, model: str, max_tokens: int
+    entity: EntityMatch, context: str, *, base_url: str, model: str, max_tokens: int,
+    llm: dict | None = None,
 ) -> str:
     """One brief completion on the local backend. Raises LocalLLMUnavailable."""
     from alfred.core.local_llm import complete
@@ -97,9 +98,8 @@ def _call_llm(
     return complete(
         SYSTEM_PROMPT,
         f"Contact: {entity.name}\n\nVault context:\n\n{context}",
-        base_url=base_url,
-        model=model,
         max_tokens=max_tokens,
+        **(llm or {"base_url": base_url, "model": model}),
     ).strip()
 
 
@@ -111,6 +111,7 @@ def synthesize_entity_brief(
     model: str,
     top_k: int = 6,
     max_tokens: int = C.BRIEF_MAX_TOKENS,
+    llm: dict | None = None,
 ) -> Optional[Brief]:
     """Query the vault for `entity`, then synthesize a brief if there's
     anything worth saying.
@@ -130,7 +131,7 @@ def synthesize_entity_brief(
         return None
 
     text = _call_llm(
-        entity, context, base_url=base_url, model=model, max_tokens=max_tokens
+        entity, context, base_url=base_url, model=model, max_tokens=max_tokens, llm=llm
     )
     if not text:
         return None
