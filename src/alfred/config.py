@@ -379,6 +379,23 @@ class AlfredConfig:
     # BM25 match to the query, then activation. 0 or None scores every
     # candidate (the pre-cap behaviour).
     rerank_pool: int | None = RERANK_POOL_DEFAULT
+    # Gated keyword retrieval (LanceDB native full-text index fused with dense
+    # search; see alfred.query.keyword). The pass runs only when the query has
+    # a rare token (identifier, file name, env var, quoted string, error name)
+    # and the table has the text column + FTS index, so it is a no-op until
+    # `alfred fts-backfill --apply` has run. Queries without a rare token are
+    # ranked exactly as before.
+    keyword_search_enabled: bool = True
+    # Reciprocal-rank-fusion constant (score = sum 1/(k + rank)).
+    keyword_rrf_k: int = 60
+    # Candidates taken from each list (dense, keyword) before note-level fusion
+    # down to top_k. Only used on the gated path.
+    keyword_fusion_pool: int = 50
+    # Notes with more chunks than this are left out of the keyword index (text
+    # stored as NULL). A catch-all note matches almost any term; measured
+    # 2026-12: p99.9 is ~54 chunks, the one outlier ~13.7k. Changing this needs
+    # a re-run of `alfred fts-backfill --apply --refill`.
+    keyword_index_max_chunks: int = 500
     # DEPRECATED / UNSUPPORTED: bm25_only enables a lightweight query mode that
     # skips Milvus/Ollama entirely and searches only the stored BM25 corpus at
     # bm25_path. That corpus is a frozen, point-in-time snapshot — it is built
