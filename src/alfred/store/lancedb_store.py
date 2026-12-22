@@ -76,6 +76,13 @@ _RECORD_TYPE_RE = re.compile(r"[a-z][a-z-]*")
 SEARCH_NPROBES = 128
 SEARCH_REFINE_FACTOR = 20
 
+# Column holding chunk text for the native full-text (keyword) index, and that
+# index's name. Lance searches rows written after the index was built by
+# flat-scanning them, so a stale index is slower, never wrong; the daily
+# scripts/compact_vault.py run (optimize_indices) folds them in.
+TEXT_COLUMN = "text"
+TEXT_INDEX = "text_idx"
+
 # Substrings that mark a *corrupt table* (interrupted-write damage: zero-byte
 # manifests, truncated fragments) as opposed to a transient/operational error
 # (permissions, disk full, schema mismatch).  We auto-quarantine only on these;
@@ -193,6 +200,12 @@ class LanceDBStore:
             pa.field("record_type",  pa.string()),
             pa.field("name",         pa.string()),
             pa.field("chunk_index",  pa.int32()),
+            # Chunk text for the full-text (keyword) index. NULL = not keyword-
+            # indexed (catch-all notes, rows written before the backfill).
+            # Tables created before this column existed keep working: writers
+            # send it only when the open table has it (see _has_text_column),
+            # and `alfred fts-backfill` adds it in place.
+            pa.field(TEXT_COLUMN,    pa.string()),
         ])
 
         # True if a corrupt table had to be quarantined + recreated empty during
@@ -372,6 +385,7 @@ class LanceDBStore:
         record_type: str,
         name: str,
         chunk_index: int = 0,
+        text: str | None = None,
     ) -> None:
         """Insert or update a single chunk.
 
@@ -381,13 +395,16 @@ class LanceDBStore:
         """
         import pyarrow as pa
 
-        row = pa.table({
+        cols = {
             "id":          [chunk_id],
             "vector":      pa.array([dense], type=pa.list_(pa.float32(), self.dims)),
             "record_type": [record_type],
             "name":        [name],
             "chunk_index": pa.array([chunk_index], type=pa.int32()),
-        })
+        }
+        if self._has_text_column():
+            cols[TEXT_COLUMN] = pa.array([text], type=pa.string())
+        row = pa.table(cols)
 
         # LanceDB upsert: merge_insert matches on "id" and updates or inserts.
         (
@@ -408,14 +425,15 @@ class LanceDBStore:
         proportionally.
 
         Each row dict needs: ``chunk_id``, ``dense``, ``record_type``, ``name``,
-        ``chunk_index``.  ``sparse`` is accepted and ignored — this backend
-        stores no sparse vectors (retrieval is dense-only).
+        ``chunk_index``, and optionally ``text`` (chunk text for the keyword
+        index; ``None`` leaves the row out of it).  ``sparse`` is accepted and
+        ignored — this backend stores no sparse vectors.
         """
         if not rows:
             return
         import pyarrow as pa
 
-        batch = pa.table({
+        cols = {
             "id":          [r["chunk_id"] for r in rows],
             "vector":      pa.array(
                 [r["dense"] for r in rows],
@@ -426,7 +444,10 @@ class LanceDBStore:
             "chunk_index": pa.array(
                 [r.get("chunk_index", 0) for r in rows], type=pa.int32()
             ),
-        })
+        }
+        if self._has_text_column():
+            cols[TEXT_COLUMN] = pa.array([r.get("text") for r in rows], type=pa.string())
+        batch = pa.table(cols)
         (
             self._tbl.merge_insert("id")
             .when_matched_update_all()
@@ -636,6 +657,79 @@ class LanceDBStore:
             if len(hits) >= top_k:
                 break
 
+        return hits
+
+    # ------------------------------------------------------------------
+    # Keyword (full-text) retrieval
+    # ------------------------------------------------------------------
+
+    def _has_text_column(self) -> bool:
+        """True if the open table has the keyword-text column.
+
+        Read per call, not cached: `alfred fts-backfill` can add the column
+        while a daemon holds this table open, and the handle's schema follows
+        the latest version (read_consistency_interval).
+        """
+        return TEXT_COLUMN in self._tbl.schema.names
+
+    def keyword_ready(self) -> bool:
+        """True if keyword_search() can return anything: column + FTS index."""
+        try:
+            if not self._has_text_column():
+                return False
+            return any(
+                TEXT_COLUMN in getattr(idx, "columns", [])
+                for idx in self._tbl.list_indices()
+            )
+        except Exception as e:
+            record_failure("lancedb.keyword_ready_failed", error=e)
+            return False
+
+    def keyword_search(
+        self,
+        query: str,
+        top_k: int = 8,
+        include_inbox: bool = False,
+        record_types: list[str] | None = None,
+    ) -> list[SearchHit]:
+        """BM25 full-text search over the ``text`` column, best match first.
+
+        Returns ``[]`` when the table has no text column or no FTS index, or
+        the query is empty, so callers can treat it as optional. ``score`` is
+        the raw full-text score (not comparable with cosine); callers fuse by
+        rank, not by score. Rows with NULL text are never matched.
+        """
+        if not query.strip() or not self.keyword_ready():
+            return []
+        q = self._tbl.search(query, query_type="fts")
+        if record_types is not None:
+            for rt in record_types:
+                if not isinstance(rt, str) or not _RECORD_TYPE_RE.fullmatch(rt):
+                    raise ValueError(f"invalid record_type: {rt!r}")
+            if not record_types:
+                return []
+            quoted = ", ".join(f"'{rt}'" for rt in record_types)
+            q = q.where(f"record_type IN ({quoted})", prefilter=True)
+        rows = (
+            q.select(["id", "record_type", "name"])
+            .limit(top_k * 3)
+            .to_list()
+        )
+        hits: list[SearchHit] = []
+        for r in rows:
+            chunk_id = r["id"]
+            rel_path = chunk_id.rsplit("::", 1)[0]
+            if not include_inbox and rel_path.startswith("inbox/"):
+                continue
+            hits.append(SearchHit(
+                chunk_id=chunk_id,
+                rel_path=rel_path,
+                score=float(r.get("_score", 0.0) or 0.0),
+                record_type=r.get("record_type", "") or "",
+                name=r.get("name", "") or "",
+            ))
+            if len(hits) >= top_k:
+                break
         return hits
 
     def file_vectors(self, batch_size: int = 4096) -> tuple[list[str], np.ndarray]:

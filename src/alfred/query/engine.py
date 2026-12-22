@@ -1,8 +1,10 @@
 """QueryEngine — retrieval pipeline (dense vector search + graph/Hopfield/rerank stages).
 
-Retrieval on the live LanceDB backend is dense-only; BM25 is used solely by
-the separate ``bm25_only`` offline path (and by the legacy Milvus backend's
-hybrid search).
+Retrieval on the live LanceDB backend is dense, plus a gated full-text pass
+(LanceDB's native FTS index) fused by note-level RRF when the query contains a
+rare token such as an identifier or file name (see alfred.query.keyword). The
+pickled BM25 corpus is used solely by the separate ``bm25_only`` offline path
+(and by the legacy Milvus backend's hybrid search).
 """
 from __future__ import annotations
 
@@ -262,17 +264,27 @@ class QueryEngine:
             t["hopfield"] = time.perf_counter() - t0
 
         # ── Step 4: Vector search (dense-only on LanceDB; hybrid on legacy Milvus) ─
+        # With a rare token in the query and a keyword index on the table, the
+        # dense pool is widened and fused with a full-text pass (Step 4b).
+        # Otherwise this is the plain dense search, unchanged.
+        keyword_terms = self._keyword_terms(text)
         t0 = time.perf_counter()
         try:
             hits = self._get_milvus().search(
                 dense_vec=dense_vec,
                 sparse_vec=sparse_vec,
-                top_k=opts.top_k,
+                top_k=max(opts.top_k, self.cfg.keyword_fusion_pool) if keyword_terms else opts.top_k,
                 include_inbox=opts.include_inbox,
             )
         except Exception as e:
             raise QueryStageError("search", e) from e
         t["search"] = time.perf_counter() - t0
+
+        # ── Step 4b: Gated keyword pass + note-level RRF fusion ───────────────
+        if keyword_terms:
+            t0 = time.perf_counter()
+            hits = self._fuse_keyword(keyword_terms, hits, opts)
+            t["keyword"] = time.perf_counter() - t0
 
         # ── Step 5: Graph spreading activation (optional) ─────────────────────
         n_seeds = len(hits)  # _spread_activate appends graph hits after these
@@ -354,6 +366,51 @@ class QueryEngine:
         )
         self._log_query(result)
         return result
+
+    def _keyword_terms(self, text: str) -> list[str]:
+        """Rare tokens that open the keyword gate, or [] for the dense-only path.
+
+        Empty unless keyword search is enabled, the query has a rare token, and
+        the store has a keyword index. Any failure here degrades to dense-only.
+        """
+        if not self.cfg.keyword_search_enabled:
+            return []
+        from alfred.query.keyword import rare_tokens
+        terms = rare_tokens(text)
+        if not terms:
+            return []
+        try:
+            ready = getattr(self._get_milvus(), "keyword_ready", None)
+            if ready is None or not ready():
+                return []
+        except Exception as e:
+            # A store that fails to open fails Step 4 with its own stage error.
+            record_failure("query.keyword_gate_failed", error=e)
+            return []
+        return terms
+
+    def _fuse_keyword(self, terms: list[str], dense: list[SearchHit], opts: QueryOptions) -> list[SearchHit]:
+        """Run the full-text pass on *terms* and RRF-fuse it with *dense*.
+
+        A failed keyword pass is counted and logged, then the dense hits are
+        returned cut to top_k, so keyword search can never take a query down.
+        """
+        from alfred.query.keyword import fts_query, fuse_by_note
+        try:
+            kw = self._get_milvus().keyword_search(
+                fts_query(terms),
+                top_k=max(opts.top_k, self.cfg.keyword_fusion_pool),
+                include_inbox=opts.include_inbox,
+            )
+        except Exception as e:
+            record_failure("query.keyword_search_failed", error=e)
+            return dense[:opts.top_k]
+        fused = fuse_by_note(dense, kw, top_k=opts.top_k, k=self.cfg.keyword_rrf_k)
+        log.debug(
+            "query.keyword_fused",
+            terms=len(terms), dense=len(dense), keyword=len(kw), fused=len(fused),
+        )
+        return fused
 
     def _cap_rerank_pool(
         self, text: str, hits: list[SearchHit], n_seeds: int, texts: dict[str, str],

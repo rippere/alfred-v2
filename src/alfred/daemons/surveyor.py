@@ -300,6 +300,9 @@ class SurveyorDaemon(BaseDaemon):
 
             chunk_ids: list[str] = []
             rows: list[dict] = []
+            # Catch-all notes stay out of the keyword index (text NULL): a note
+            # this long matches almost any term. Same rule as fts-backfill.
+            keyword_indexed = len(chunks) <= getattr(self.cfg, "keyword_index_max_chunks", 500)
             try:
                 for chunk_id, text in chunks:
                     # Sanitize chunk_id to avoid Milvus apostrophe bug
@@ -315,6 +318,7 @@ class SurveyorDaemon(BaseDaemon):
                         "record_type": record.record_type,
                         "name": record.frontmatter.get("name", rel_path),
                         "chunk_index": len(chunk_ids),
+                        "text": text if keyword_indexed else None,
                     })
                     chunk_ids.append(safe_id)
             except EmbeddingBackendUnavailable as e:
