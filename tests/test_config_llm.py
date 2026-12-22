@@ -11,7 +11,12 @@ from pathlib import Path
 import pytest
 import yaml
 
-from alfred.config import AlfredConfig, LocalOnlyViolation
+from alfred.config import (
+    LOCAL_OLLAMA_PORTS,
+    AlfredConfig,
+    LocalOnlyViolation,
+    is_local_ollama_url,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REAL_CONFIGS = [
@@ -84,18 +89,26 @@ def test_real_configs_route_as_cut_over(config_name, monkeypatch):
     if config_name in SPARK_VAULTS:
         assert cfg.llm["api"] == "openai"
         assert cfg.llm["base_url"] == "https://spark.test.ts.net:8000/v1"
-        assert cfg.llm["fallback_model"] == "orcarouter/Qwen3.8-27B-Uncensored:q5_K_M"
+        assert cfg.llm["fallback_model"] == "muse-glimmer:30b-q4km"
         assert cfg.llm["fallback_base_url"] == cfg.embed_base_url == "http://localhost:11434"
+        assert cfg.llm["ollama_system_prefix"] == "Reasoning strength: 8."
+        assert cfg.llm["ollama_extra_tokens"] == 512
         assert not cfg.local_only
         return
     assert cfg.llm["api"] == "ollama"
-    assert cfg.llm["model"] == cfg.ollama_llm_model == "orcarouter/Qwen3.8-27B-Uncensored:q5_K_M"
     if config_name == "config-employment.yaml":
+        # Employment runs on the RTX 5070's own Ollama, loopback :11435.
         assert cfg.local_only
-        assert cfg.llm["base_url"] == cfg.embed_base_url == "http://127.0.0.1:11434"
+        assert cfg.llm["model"] == cfg.ollama_llm_model == "gemma4:e4b"
+        assert cfg.llm["base_url"] == cfg.embed_base_url == "http://127.0.0.1:11435"
+        assert cfg.llm["ollama_system_prefix"] == ""
+        assert cfg.llm["ollama_extra_tokens"] == 0
     else:
         assert not cfg.local_only
+        assert cfg.llm["model"] == cfg.ollama_llm_model == "muse-glimmer:30b-q4km"
         assert cfg.llm["base_url"] == cfg.embed_base_url == "http://localhost:11434"
+        assert cfg.llm["ollama_system_prefix"] == "Reasoning strength: 8."
+        assert cfg.llm["ollama_extra_tokens"] == 512
 
 
 def test_openai_takes_base_url_and_model_from_the_environment(tmp_path, monkeypatch):
@@ -115,6 +128,8 @@ def test_openai_takes_base_url_and_model_from_the_environment(tmp_path, monkeypa
         "spark_timeout": 120.0,
         "fallback_base_url": "http://localhost:11434",
         "fallback_model": "orcarouter/Qwen3.8-27B-Uncensored:q5_K_M",
+        "ollama_system_prefix": "",
+        "ollama_extra_tokens": 0,
     }
     # The key is read per call from the variable named here, never held.
     assert "sk-secret" not in repr(cfg)
@@ -159,6 +174,8 @@ def test_explicit_block_values_win_over_the_environment(tmp_path, monkeypatch):
         "spark_timeout": 120.0,
         "fallback_base_url": "http://localhost:11434",
         "fallback_model": "orcarouter/Qwen3.8-27B-Uncensored:q5_K_M",
+        "ollama_system_prefix": "",
+        "ollama_extra_tokens": 0,
     }
 
 
@@ -209,11 +226,13 @@ def test_employment_stays_local_when_the_fleet_flips(tmp_path, monkeypatch, flip
     assert employment.local_only
     assert employment.llm == {
         "api": "ollama",
-        "base_url": "http://127.0.0.1:11434",
-        "model": "orcarouter/Qwen3.8-27B-Uncensored:q5_K_M",
+        "base_url": "http://127.0.0.1:11435",
+        "model": "gemma4:e4b",
         "local_only": True,
+        "ollama_system_prefix": "",
+        "ollama_extra_tokens": 0,
     }
-    assert employment.embed_base_url == "http://127.0.0.1:11434"
+    assert employment.embed_base_url == "http://127.0.0.1:11435"
     assert personal.llm["api"] == "openai"
     assert personal.llm["base_url"].startswith("https://")
     assert personal.embed_base_url == (ollama_url or "http://localhost:11434")
@@ -240,8 +259,10 @@ def test_main_vault_stays_on_ollama_when_the_base_flips(tmp_path, monkeypatch, f
     assert main.llm == {
         "api": "ollama",
         "base_url": "http://localhost:11434",
-        "model": "orcarouter/Qwen3.8-27B-Uncensored:q5_K_M",
+        "model": "muse-glimmer:30b-q4km",
         "local_only": False,
+        "ollama_system_prefix": "Reasoning strength: 8.",
+        "ollama_extra_tokens": 512,
     }
     assert personal.llm["api"] == "openai"
 
@@ -270,7 +291,9 @@ def test_the_documented_enablement_moves_one_satellite_only(tmp_path, monkeypatc
         "allow_spark": False,
         "spark_timeout": 120.0,
         "fallback_base_url": "http://localhost:11434",
-        "fallback_model": "orcarouter/Qwen3.8-27B-Uncensored:q5_K_M",
+        "fallback_model": "muse-glimmer:30b-q4km",
+        "ollama_system_prefix": "Reasoning strength: 8.",
+        "ollama_extra_tokens": 512,
     }
     assert personal.embed_base_url == "http://localhost:11434"
     for name in REAL_CONFIGS:
@@ -320,10 +343,10 @@ def test_employment_chat_and_embeddings_hit_loopback_when_base_llm_and_ollama_fl
     # The model is checked with the local Ollama (/api/show) before its
     # first send; the check goes to loopback too.
     assert seen == [
-        "http://127.0.0.1:11434/api/show",
-        "http://127.0.0.1:11434/api/chat",
+        "http://127.0.0.1:11435/api/show",
+        "http://127.0.0.1:11435/api/chat",
     ]
-    assert surveyor._get_embedder().url == "http://127.0.0.1:11434/api/embeddings"
+    assert surveyor._get_embedder().url == "http://127.0.0.1:11435/api/embeddings"
     assert surveyor._get_embedder().local_only
 
 
@@ -333,6 +356,7 @@ def test_employment_chat_and_embeddings_hit_loopback_when_base_llm_and_ollama_fl
 @pytest.mark.parametrize("url", [
     "http://127.0.0.1:11434", "http://127.0.0.1:11434/", "http://localhost:11434",
     "http://[::1]:11434",
+    "http://127.0.0.1:11435", "http://localhost:11435", "http://[::1]:11435",
 ])
 def test_local_only_accepts_loopback_ollama(tmp_path, url):
     cfg = AlfredConfig.load(_write(
@@ -346,6 +370,13 @@ def test_local_only_accepts_loopback_ollama(tmp_path, url):
     "http://spark.test:11434",          # another host on Ollama's port
     "http://127.0.0.2:11434",           # loopback range, not the loopback address
     "http://127.0.0.1:8000",            # a local vLLM is not the local Ollama
+    "http://127.0.0.1:11436",           # next to the two Ollamas, could be a tunnel
+    "http://127.0.0.1:8080",
+    "http://localhost:11436",
+    "http://spark.test:11435",          # another host on the 5070 Ollama's port
+    "https://127.0.0.1:11435",
+    "http://user@127.0.0.1:11435",
+    "http://127.0.0.1:11435/v1",
     "http://localhost",                 # no port: 80
     "https://127.0.0.1:11434",
     "http://user@127.0.0.1:11434",
@@ -357,6 +388,34 @@ def test_local_only_refuses_any_other_url(tmp_path, url, where):
     vault = {"local_only": True, where: {"base_url": url}}
     with pytest.raises(LocalOnlyViolation, match="local-only vault"):
         AlfredConfig.load(_write(tmp_path, {}, vault))
+
+
+@pytest.mark.parametrize("url, ok", [
+    ("http://127.0.0.1:11434", True),       # the TITAN's Ollama
+    ("http://127.0.0.1:11435", True),       # the RTX 5070's Ollama
+    ("http://localhost:11435/", True),
+    ("http://[::1]:11435", True),
+    ("http://127.0.0.1:11436", False),      # any other loopback port could be a tunnel
+    ("http://127.0.0.1:11433", False),
+    ("http://127.0.0.1:8080", False),
+    ("http://localhost:8000", False),
+    ("http://[::1]:11436", False),
+    ("http://127.0.0.1", False),
+    ("http://spark.test:11435", False),
+    ("https://127.0.0.1:11435", False),
+    ("http://user@127.0.0.1:11435", False),
+    ("http://127.0.0.1:11435/v1", False),
+])
+def test_is_local_ollama_url_takes_only_the_two_loopback_ports(url, ok):
+    assert LOCAL_OLLAMA_PORTS == {11434, 11435}
+    assert is_local_ollama_url(url) is ok
+
+
+def test_local_only_violation_names_both_ports(tmp_path):
+    with pytest.raises(LocalOnlyViolation, match=r"127\.0\.0\.1:11434/11435"):
+        AlfredConfig.load(_write(
+            tmp_path, {}, {"local_only": True, "ollama": {"base_url": "http://127.0.0.1:11436"}},
+        ))
 
 
 def test_local_only_refuses_the_openai_api_even_on_loopback(tmp_path):
@@ -514,7 +573,8 @@ def test_employment_may_opt_in_to_the_spark_explicitly(tmp_path, monkeypatch):
     assert cfg.llm["allow_spark"] is True
     assert cfg.llm["base_url"] == "https://spark-0000.tail0000.ts.net:8000/v1"
     # The fallback and the embeddings stay on loopback.
-    assert cfg.llm["fallback_base_url"] == cfg.embed_base_url == "http://127.0.0.1:11434"
+    assert cfg.llm["fallback_base_url"] == cfg.embed_base_url == "http://127.0.0.1:11435"
+    assert cfg.llm["fallback_model"] == "gemma4:e4b"
     assert cfg.llm["local_only"] is True
 
 
@@ -549,6 +609,43 @@ def test_allow_spark_does_not_lift_the_embedding_pin(tmp_path, monkeypatch):
 def test_bad_llm_values_fail_the_load(tmp_path, bad):
     with pytest.raises(ValueError):
         AlfredConfig.load(_write(tmp_path, {}, {"llm": bad}))
+
+
+# ── ollama.llm_system_prefix / llm_extra_tokens (Muse Glimmer) ──────────────
+
+
+def test_ollama_prefix_and_extra_tokens_default_to_off(tmp_path, monkeypatch):
+    cfg = AlfredConfig.load(_write(tmp_path, {}, {}))
+    assert cfg.ollama_llm_system_prefix == "" and cfg.ollama_llm_extra_tokens == 0
+    assert cfg.llm["ollama_system_prefix"] == "" and cfg.llm["ollama_extra_tokens"] == 0
+
+    monkeypatch.setenv("SPARK_BASE_URL", "https://spark.test/v1")
+    monkeypatch.setenv("SPARK_MODEL", "m")
+    cfg = AlfredConfig.load(_write(
+        tmp_path, {"ollama": {"llm_model": "m2"}}, {"llm": {"api": "openai"}},
+    ))
+    assert cfg.llm["ollama_system_prefix"] == "" and cfg.llm["ollama_extra_tokens"] == 0
+
+
+def test_ollama_prefix_and_extra_tokens_reach_both_llm_branches(tmp_path, monkeypatch):
+    ol = {"ollama": {"llm_system_prefix": "Reasoning strength: 8.", "llm_extra_tokens": 512}}
+    cfg = AlfredConfig.load(_write(tmp_path, ol, {}))
+    assert cfg.llm["api"] == "ollama"
+    assert cfg.llm["ollama_system_prefix"] == "Reasoning strength: 8."
+    assert cfg.llm["ollama_extra_tokens"] == 512
+
+    monkeypatch.setenv("SPARK_BASE_URL", "https://spark.test/v1")
+    monkeypatch.setenv("SPARK_MODEL", "m")
+    cfg = AlfredConfig.load(_write(tmp_path, ol, {"llm": {"api": "openai"}}))
+    assert cfg.llm["api"] == "openai"
+    assert cfg.llm["ollama_system_prefix"] == "Reasoning strength: 8."
+    assert cfg.llm["ollama_extra_tokens"] == 512
+
+
+@pytest.mark.parametrize("bad", [-1, "512", 1.5, True, False, None])
+def test_bad_ollama_extra_tokens_fail_the_load(tmp_path, bad):
+    with pytest.raises(ValueError, match="llm_extra_tokens"):
+        AlfredConfig.load(_write(tmp_path, {}, {"ollama": {"llm_extra_tokens": bad}}))
 
 
 def test_timeout_s_reaches_the_spark_call(tmp_path, monkeypatch):

@@ -11,7 +11,7 @@ data_dir: ./data-employment
 # The meta MCP server loads this file too.
 #
 # local_only makes AlfredConfig.load() refuse any ollama URL that is not
-# http://127.0.0.1|localhost|[::1]:11434, any Ollama cloud model name
+# http://127.0.0.1|localhost|[::1] on :11434 (TITAN) or :11435 (RTX 5070), any Ollama cloud model name
 # (*cloud, *:cloud), and llm.api other than ollama unless llm.allow_spark is
 # true here. Before each Ollama send the local Ollama is also asked
 # (/api/show) whether the model runs remotely, which catches a cloud model
@@ -34,11 +34,16 @@ data_dir: ./data-employment
 local_only: true
 
 ollama:
-  base_url: http://127.0.0.1:11434
+  # The RTX 5070's own Ollama (user unit ollama-5070, loopback :11435), so
+  # employment never shares the TITAN. gemma4:e4b matched the 27B 10/10 on
+  # employment tasks in the 2026-12-22 local gate. Rollback: :11434 + the 27B.
+  base_url: http://127.0.0.1:11435
   embed_model: nomic-embed-text
-  llm_model: orcarouter/Qwen3.8-27B-Uncensored:q5_K_M
+  llm_model: gemma4:e4b
+  llm_system_prefix: ""
+  llm_extra_tokens: 0
 
 llm:
   api: ollama
-  base_url: http://127.0.0.1:11434
+  base_url: http://127.0.0.1:11435
   model: ""
