@@ -191,6 +191,8 @@ def complete(
     spark_timeout: float | None = None,
     fallback_base_url: str | None = None,
     fallback_model: str | None = None,
+    ollama_system_prefix: str = "",
+    ollama_extra_tokens: int = 0,
     provenance: Iterable[str | None] = (),
 ) -> str:
     """Run one completion and return the assistant's text.
@@ -233,7 +235,8 @@ def complete(
         return _complete_ollama(
             messages, base_url=base_url, model=model, json_mode=json_mode,
             max_tokens=max_tokens, timeout=timeout, who=who, phash=phash,
-            prompt_chars=prompt_chars,
+            prompt_chars=prompt_chars, system_prefix=ollama_system_prefix,
+            extra_tokens=ollama_extra_tokens,
         )
     if api != "openai":
         raise ValueError(f"unknown llm api {api!r}")
@@ -250,6 +253,7 @@ def complete(
             json_mode=json_mode, max_tokens=max_tokens, timeout=timeout, who=who,
             phash=llm_meter.prompt_hash(fallback_model, system, user),
             prompt_chars=prompt_chars, route=route,
+            system_prefix=ollama_system_prefix, extra_tokens=ollama_extra_tokens,
         )
 
     if must_stay_off_spark(system, user, *provenance):
@@ -304,8 +308,20 @@ def _complete_ollama(
     phash: str,
     prompt_chars: int,
     route: str | None = None,
+    system_prefix: str = "",
+    extra_tokens: int = 0,
 ) -> str:
-    """One /api/chat call, metered. route marks a call the Spark path sent here."""
+    """One /api/chat call, metered. route marks a call the Spark path sent here.
+
+    system_prefix / extra_tokens: see AlfredConfig.ollama_llm_system_prefix.
+    """
+    if system_prefix:
+        messages = [
+            {**m, "content": f"{system_prefix}\n\n{m['content']}" if m["content"] else system_prefix}
+            if m["role"] == "system" else m
+            for m in messages
+        ]
+    max_tokens += extra_tokens
     payload: dict = {
         "model": model,
         "stream": False,

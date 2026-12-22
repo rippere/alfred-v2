@@ -21,7 +21,14 @@ vault:
 ollama:
   base_url: http://localhost:11434
   embed_model: nomic-embed-text
-  llm_model: orcarouter/Qwen3.8-27B-Uncensored:q5_K_M
+  # Muse Glimmer 1.5 30B (Q4_K_M + vision projector, TITAN). It always reasons
+  # and ignores think:false; the prefix sets its lowest reasoning strength and
+  # the extra tokens keep that reasoning from eating the answer's budget. Local
+  # gate 2026-12-22: matched the 27B on every main/employment task. Rollback:
+  # llm_model: orcarouter/Qwen3.8-27B-Uncensored:q5_K_M, prefix "", extra 0.
+  llm_model: muse-glimmer:30b-q4km
+  llm_system_prefix: "Reasoning strength: 8."
+  llm_extra_tokens: 512
 
 # Completions backend for daemon calls that take **cfg.llm (today: the
 # distiller). Embeddings stay on the ollama: block above whatever this says.

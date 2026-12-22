@@ -97,6 +97,8 @@ def test_default_config_selects_todays_ollama_backend(tmp_path):
         "base_url": cfg.ollama_base_url,
         "model": cfg.ollama_llm_model,
         "local_only": False,
+        "ollama_system_prefix": "",
+        "ollama_extra_tokens": 0,
     }
 
 
@@ -476,6 +478,93 @@ def test_spark_failure_or_timeout_falls_back_to_local_ollama(monkeypatch, respon
     recs = _meter_lines()
     assert [(r["route"], r["ok"]) for r in recs] == [("spark", False), ("ollama-fallback", True)]
     assert recs[1]["endpoint"] == "http://127.0.0.1:11434/api/chat"
+
+
+# ── ollama_system_prefix / ollama_extra_tokens (Muse Glimmer) ───────────────
+
+MUSE = {"ollama_system_prefix": "Reasoning strength: 8.", "ollama_extra_tokens": 512}
+
+
+def test_ollama_prefix_goes_before_the_system_prompt_and_extra_tokens_on_the_budget(monkeypatch):
+    seen = _capture_ollama(monkeypatch)
+
+    complete("SYS", "USER", base_url="http://localhost:11434", model="m",
+             max_tokens=256, **MUSE)
+
+    body = seen[0]["json"]
+    assert body["messages"] == [
+        {"role": "system", "content": "Reasoning strength: 8.\n\nSYS"},
+        {"role": "user", "content": "USER"},  # the user turn is untouched
+    ]
+    assert body["options"] == {"num_predict": 256 + 512}
+
+
+def test_ollama_prefix_with_an_empty_system_prompt_is_the_whole_system_message(monkeypatch):
+    seen = _capture_ollama(monkeypatch)
+
+    complete("", "PROMPT", base_url="http://localhost:11434", model="m", **MUSE)
+
+    assert seen[0]["json"]["messages"] == [
+        {"role": "system", "content": "Reasoning strength: 8."},
+        {"role": "user", "content": "PROMPT"},
+    ]
+    assert seen[0]["json"]["options"] == {"num_predict": 2048 + 512}
+
+
+def test_ollama_extra_tokens_alone_leaves_the_messages_alone(monkeypatch):
+    seen = _capture_ollama(monkeypatch)
+
+    complete("SYS", "USER", base_url="http://localhost:11434", model="m",
+             max_tokens=100, ollama_extra_tokens=50)
+
+    assert seen[0]["json"]["messages"][0] == {"role": "system", "content": "SYS"}
+    assert seen[0]["json"]["options"] == {"num_predict": 150}
+
+
+def test_spark_fallback_gets_the_prefix_and_extra_tokens_but_the_spark_does_not(monkeypatch):
+    spark_seen = _fake_openai_server(monkeypatch, lambda req: httpx.Response(503, json={}))
+    seen = _capture_ollama(monkeypatch, content="LOCAL")
+
+    out = complete("SYS", "USER", base_url=SPARK, model="spark-m", api="openai",
+                   max_tokens=300, **FALLBACK, **MUSE)
+
+    assert out == "LOCAL"
+    spark_body = json.loads(spark_seen[0].content)
+    assert spark_body["messages"] == [
+        {"role": "system", "content": "SYS"}, {"role": "user", "content": "USER"},
+    ]
+    assert spark_body["max_tokens"] == 300
+    assert seen[0]["url"] == "http://127.0.0.1:11434/api/chat"
+    assert seen[0]["json"]["model"] == "qwen-local"
+    assert seen[0]["json"]["messages"] == [
+        {"role": "system", "content": "Reasoning strength: 8.\n\nSYS"},
+        {"role": "user", "content": "USER"},
+    ]
+    assert seen[0]["json"]["options"] == {"num_predict": 300 + 512}
+
+
+def test_guarded_text_sent_to_the_fallback_gets_the_prefix_too(monkeypatch):
+    monkeypatch.setattr(local_llm, "_openai_client",
+                        lambda *a: (_ for _ in ()).throw(AssertionError("sent")))
+    seen = _capture_ollama(monkeypatch, content="LOCAL")
+
+    complete("SYS", "betson-gameroom-twin", base_url=SPARK, model="m", api="openai",
+             max_tokens=100, **FALLBACK, **MUSE)
+
+    assert seen[0]["json"]["messages"][0]["content"] == "Reasoning strength: 8.\n\nSYS"
+    assert seen[0]["json"]["options"] == {"num_predict": 612}
+
+
+def test_cfg_llm_carries_the_prefix_into_complete(tmp_path, monkeypatch):
+    """cfg.llm is splatted into complete(): the new keys must be accepted and used."""
+    seen = _capture_ollama(monkeypatch)
+    cfg = AlfredConfig(vault_path=tmp_path, data_dir=tmp_path / "data",
+                       ollama_llm_system_prefix="P.", ollama_llm_extra_tokens=7)
+
+    complete("SYS", "USER", max_tokens=10, **cfg.llm)
+
+    assert seen[0]["json"]["messages"][0]["content"] == "P.\n\nSYS"
+    assert seen[0]["json"]["options"] == {"num_predict": 17}
 
 
 def test_spark_failure_without_a_fallback_still_raises(monkeypatch):
