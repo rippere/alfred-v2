@@ -35,6 +35,9 @@ LOCAL_ONLY_VAULT_ROOTS = (
 )
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 LOCAL_OLLAMA_PORT = 11434
+# benderman's own Ollamas: the TITAN system service (11434) and the RTX 5070
+# user unit ollama-5070 (11435). Any other loopback port could be a tunnel.
+LOCAL_OLLAMA_PORTS = frozenset({LOCAL_OLLAMA_PORT, 11435})
 
 # Ollama cloud models (gpt-oss:120b-cloud, glm-4.6:cloud, foo-cloud:latest):
 # the local server accepts the request on loopback and forwards the prompt to
@@ -53,6 +56,8 @@ _CONSUMED_KEYS: frozenset[tuple[str, ...]] = frozenset({
     ("ollama", "base_url"),
     ("ollama", "embed_model"),
     ("ollama", "llm_model"),
+    ("ollama", "llm_system_prefix"),
+    ("ollama", "llm_extra_tokens"),
     ("llm", "api"),
     ("llm", "base_url"),
     ("llm", "model"),
@@ -178,7 +183,7 @@ def spark_env(name: str) -> str | None:
 
 
 def is_local_ollama_url(url: str) -> bool:
-    """True only for plain http to benderman's own Ollama on loopback:11434."""
+    """True only for plain http to one of benderman's own Ollamas on loopback (LOCAL_OLLAMA_PORTS)."""
     try:
         parts = urlsplit(url or "")
         port = parts.port
@@ -187,7 +192,7 @@ def is_local_ollama_url(url: str) -> bool:
     return (
         parts.scheme == "http"
         and (parts.hostname or "") in LOOPBACK_HOSTS
-        and port == LOCAL_OLLAMA_PORT
+        and port in LOCAL_OLLAMA_PORTS
         and not parts.username
         and parts.path in ("", "/")
     )
@@ -274,6 +279,13 @@ class AlfredConfig:
     ollama_base_url: str = "http://localhost:11434"
     ollama_embed_model: str = "nomic-embed-text"
     ollama_llm_model: str = "orcarouter/Qwen3.8-27B-Uncensored:q5_K_M"
+    # For an Ollama model that always reasons and ignores think:false (Muse
+    # Glimmer): a line put before every system prompt sent to it (e.g. its
+    # "Reasoning strength: 8.") and extra tokens on every max_tokens, so the
+    # reasoning cannot eat the answer's budget. Applies whether the model is
+    # the vault's primary or the Spark's fallback.
+    ollama_llm_system_prefix: str = ""
+    ollama_llm_extra_tokens: int = 0
     embed_dims: int = 768
 
     # Completions backend (the `llm:` block) for every daemon call and query
@@ -484,7 +496,7 @@ class AlfredConfig:
             raise LocalOnlyViolation(
                 f"local-only vault {self.vault_path}: "
                 + "; ".join(problems)
-                + f" (only models that run on http://127.0.0.1:{LOCAL_OLLAMA_PORT}"
+                + f" (only models that run on http://127.0.0.1:{'/'.join(map(str, sorted(LOCAL_OLLAMA_PORTS)))}"
                 " or localhost/[::1] are allowed)"
             )
 
@@ -508,6 +520,8 @@ class AlfredConfig:
                 "base_url": self.llm_base_url or self.ollama_base_url,
                 "model": self.llm_model or self.ollama_llm_model,
                 "local_only": self.local_only,
+                "ollama_system_prefix": self.ollama_llm_system_prefix,
+                "ollama_extra_tokens": self.ollama_llm_extra_tokens,
             }
         # The Spark, with the local Ollama as the fallback for any failure or
         # timeout. local_llm keeps twin/Employment-provenance text on the
@@ -522,6 +536,8 @@ class AlfredConfig:
             "spark_timeout": self.llm_timeout_s,
             "fallback_base_url": self.ollama_base_url,
             "fallback_model": self.ollama_llm_model,
+            "ollama_system_prefix": self.ollama_llm_system_prefix,
+            "ollama_extra_tokens": self.ollama_llm_extra_tokens,
         }
 
     @property
@@ -578,6 +594,11 @@ class AlfredConfig:
             cfg.ollama_base_url = ol.get("base_url", cfg.ollama_base_url)
             cfg.ollama_embed_model = ol.get("embed_model", cfg.ollama_embed_model)
             cfg.ollama_llm_model = ol.get("llm_model", cfg.ollama_llm_model)
+            cfg.ollama_llm_system_prefix = str(ol.get("llm_system_prefix", cfg.ollama_llm_system_prefix) or "")
+            extra = ol.get("llm_extra_tokens", cfg.ollama_llm_extra_tokens)
+            if isinstance(extra, bool) or not isinstance(extra, int) or extra < 0:
+                raise ValueError(f"{path}: ollama.llm_extra_tokens must be a non-negative integer, got {extra!r}")
+            cfg.ollama_llm_extra_tokens = extra
 
         # Completions backend
         if lm := raw.get("llm"):

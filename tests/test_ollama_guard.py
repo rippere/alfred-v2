@@ -32,6 +32,8 @@ from alfred.embed.ollama import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 QWEN = "orcarouter/Qwen3.8-27B-Uncensored:q5_K_M"
+FLEET_MODEL = "muse-glimmer:30b-q4km"      # config-base.yaml, the TITAN
+EMPLOYMENT_MODEL = "gemma4:e4b"            # config-employment.yaml, the RTX 5070
 CLOUD_REPLY = {"remote_model": "gpt-oss:120b", "remote_host": "https://ollama.com:443",
                "details": {"format": ""}}
 
@@ -79,7 +81,7 @@ def test_cloud_model_names_are_recognised(name):
 
 
 @pytest.mark.parametrize("name", [
-    QWEN, "nomic-embed-text", "nomic-embed-text:latest", "qwen3:32b", "mistral:latest",
+    QWEN, FLEET_MODEL, EMPLOYMENT_MODEL, "nomic-embed-text", "nomic-embed-text:latest", "qwen3:32b", "mistral:latest",
     "cloudy-model:7b", "",
 ])
 def test_local_model_names_are_not(name):
@@ -97,16 +99,22 @@ def test_a_cloud_model_in_the_base_does_not_reach_employment(tmp_path):
     ))
 
     assert cfg.local_only
-    assert cfg.llm["model"] == cfg.ollama_llm_model == QWEN
+    assert cfg.llm["model"] == cfg.ollama_llm_model == EMPLOYMENT_MODEL
     assert cfg.ollama_embed_model == "nomic-embed-text"
 
 
 def test_employment_pins_are_todays_fleet_models():
-    """Pinning changed nothing: the pinned models are the base's models."""
+    """Employment pins its own local model (the RTX 5070's gemma4:e4b, no
+    Muse prefix or extra tokens); the base names the TITAN's Muse Glimmer.
+    Embeddings are the same model in both, and nothing pinned is a cloud model."""
     base = yaml.safe_load((REPO_ROOT / "config-base.yaml").read_text())["ollama"]
     pinned = yaml.safe_load((REPO_ROOT / "config-employment.yaml").read_text())["ollama"]
-    assert pinned["llm_model"] == base["llm_model"] == QWEN
+    assert base["llm_model"] == FLEET_MODEL
+    assert pinned["llm_model"] == EMPLOYMENT_MODEL
+    assert pinned["llm_system_prefix"] == "" and pinned["llm_extra_tokens"] == 0
     assert pinned["embed_model"] == base["embed_model"] == "nomic-embed-text"
+    for name in (base["llm_model"], pinned["llm_model"], pinned["embed_model"]):
+        assert not is_ollama_cloud_model(name), name
 
 
 def test_deleted_model_pins_and_a_cloud_base_fail_the_load(tmp_path):
