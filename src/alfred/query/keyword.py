@@ -40,6 +40,12 @@ _FILE_RE = re.compile(r"[\w\-]{2,}\.(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{1,5}")
 _ALL_CAPS_RE = re.compile(r"[A-Z]{6,}")
 # A class-like name ending in Error/Exception/Warning; bare "Error" is prose.
 _ERROR_RE = re.compile(r"\w+(?:Error|Exception|Warning)")
+# English stopwords the FTS tokenizer drops; a quoted span made only of these
+# would reach lance as an empty query.
+_STOPWORDS = frozenset(
+    "a an and are as at be but by for if in into is it no not of on or such "
+    "that the their then there these they this to was will with".split()
+)
 _HAS_LETTER = re.compile(r"[A-Za-z]")
 _HAS_DIGIT = re.compile(r"\d")
 # Characters the FTS tokenizer would split on anyway; replacing them keeps
@@ -110,7 +116,9 @@ def rare_tokens(text: str) -> list[str]:
 
     for m in _QUOTED_RE.finditer(text):
         inner = m.group(2).strip()
-        if inner:
+        # A span of only stopwords ("to be or not") is empty to the FTS
+        # tokenizer, and lance raises on it once unindexed rows exist.
+        if inner and any(w.lower() not in _STOPWORDS for w in re.findall(r"\w+", inner)):
             _add(inner)
     rest = _QUOTED_RE.sub(" ", text)
     for m in _TOKEN_RE.finditer(rest):

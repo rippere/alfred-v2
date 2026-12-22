@@ -312,3 +312,19 @@ def test_surveyor_sends_text_and_nulls_catch_all_notes(tmp_path, monkeypatch):
     bigs = [r for cid, r in store.rows.items() if cid.startswith("notes/big.md")]
     assert len(small) == 1 and "ALFRED_DATA_DIR" in small[0]["text"]
     assert len(bigs) > 2 and all(r["text"] is None for r in bigs)
+
+
+def test_stopword_only_quoted_span_is_not_a_rare_token():
+    from alfred.query.keyword import rare_tokens
+    assert rare_tokens('what is "to be or not"?') == []
+    assert rare_tokens('find "to be or not" in alfred_query.py') == ["alfred_query.py"]
+
+
+def test_rare_token_with_no_keyword_hits_matches_dense_only(make_engine):
+    gated = _FakeStore(kw_hits=[])
+    off = _FakeStore()
+    q = "where is NO_SUCH_IDENTIFIER set"
+    a = make_engine(gated).query(q, QueryOptions(**OPTS))
+    b = make_engine(off, keyword_search_enabled=False).query(q, QueryOptions(**OPTS))
+    assert gated.kw_calls == ["NO_SUCH_IDENTIFIER"]
+    assert [(h.chunk_id, h.score) for h in a.hits] == [(h.chunk_id, h.score) for h in b.hits]

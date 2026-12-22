@@ -405,6 +405,9 @@ class QueryEngine:
         except Exception as e:
             record_failure("query.keyword_search_failed", error=e)
             return dense[:opts.top_k]
+        if not kw:
+            # Nothing matched: keep the dense-only result exactly as it was.
+            return dense[:opts.top_k]
         fused = fuse_by_note(dense, kw, top_k=opts.top_k, k=self.cfg.keyword_rrf_k)
         log.debug(
             "query.keyword_fused",
