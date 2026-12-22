@@ -30,6 +30,7 @@ def synthesize(
     ollama_base_url: str,
     ollama_model: str,
     preamble: str = "",
+    llm: dict | None = None,
 ) -> tuple[str, str, str]:
     """Returns (answer, backend_label, model_label).
 
@@ -38,11 +39,15 @@ def synthesize(
     the vault had nothing to say.
     """
     system = (preamble + "\n\n" + SYSTEM_PROMPT).strip() if preamble else SYSTEM_PROMPT
+    # llm is cfg.llm (Ollama, or the Spark with Ollama as fallback); without it
+    # the call goes to the given Ollama, as it always has.
+    backend = llm or {"base_url": ollama_base_url, "model": ollama_model}
     answer = complete(
         system,
         f"Query: {query}\n\nVault context:\n\n{context}",
-        base_url=ollama_base_url,
-        model=ollama_model,
         max_tokens=2048,
+        **backend,
     )
-    return answer, "Ollama (local)", ollama_model
+    if backend.get("api", "ollama") == "ollama":
+        return answer, "Ollama (local)", backend["model"]
+    return answer, "Spark (Ollama fallback)", backend["model"]

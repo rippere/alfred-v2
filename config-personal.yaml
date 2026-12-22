@@ -12,3 +12,11 @@ vault:
     - content/published       # finished posts — no need to re-index
 
 data_dir: ./data-personal
+
+# DGX Spark (tabby) for completions, local Ollama as fallback for any failure;
+# embeddings stay on Ollama. §8 gate passed 2026-12-22 (dgx-spark
+# sop/project-playbook.md §2). base_url comes from SPARK_BASE_URL
+# (~/.config/spark/env). Rollback: api: ollama, then restart the unit.
+llm:
+  api: openai
+  model: Qwen3.8-Flash-Next-Uncensored-exl3-3bpw

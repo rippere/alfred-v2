@@ -110,3 +110,62 @@ def test_raw_path_agrees_with_parsed_predicate():
 
 def test_prefixes_and_types_stay_in_sync():
     assert {p.rstrip("/") for p in DAEMON_OUTPUT_PREFIXES} == set(DAEMON_OUTPUT_TYPES)
+
+
+# --- must_stay_off_spark: normalization bypasses ------------------------------
+from alfred.core.provenance import must_stay_off_spark  # noqa: E402
+
+
+@pytest.mark.parametrize("text", [
+    "/mnt/external/Employment/Betson/x",
+    "-mnt-external-Employment-Betson-betson-wizard",
+    "/home/u/.claude/projects/-mnt-external-Employment-Betson-foo/s.jsonl",
+    "%2Fmnt%2Fexternal%2FEmployment",
+    "%2fMNT%2fexternal%2femployment%2fx",
+    "%252Fmnt%252Fexternal%252FEmployment",
+    "/mnt/external//Employment",
+    "/mnt//external///Employment/x",
+    "\\mnt\\external\\Employment\\Betson",
+    "C:\\mnt\\external\\Employment",
+    "/mnt/external/Projects/../Employment/Betson/x",
+    "../Employment/Betson/thing",
+    "Employment/Betson",
+    "betson-arcade-floorplan-optimizer",
+    "gameroom-maintenance-app",
+    "betson-gameroom-twin",
+    "betson-wizard-review",
+    "Betson-Wizard-Review",
+    "%ff%fe",  # undecodable: fails closed
+])
+def test_spark_deny_bypasses_are_blocked(text):
+    assert must_stay_off_spark(text) is True
+    assert must_stay_off_spark("harmless", None, text) is True
+
+
+@pytest.mark.parametrize("text", [
+    "",
+    None,
+    "summarize this meeting about quarterly planning",
+    "/mnt/external/Projects/alfred-v2/src",
+    "a note in vault-employment about planning",
+    "employment history and job search notes",
+    "100% sure, 50%",
+    "the wizard review went well",
+])
+def test_ordinary_text_stays_spark_eligible(text):
+    assert must_stay_off_spark(text) is False
+
+
+@pytest.mark.parametrize("text", [
+    "/mnt/external/./Employment/x",
+    "/mnt/external/Projects/../Employment/notes.md",
+    "/mnt/./external/././Employment",
+    "-mnt-external-.-Employment-x",
+])
+def test_spark_deny_dot_segments_are_blocked(text):
+    assert must_stay_off_spark(text) is True
+
+
+@pytest.mark.parametrize("text", ["see ./README.md", "../config.yaml", "/mnt/external/Projects/x/../y"])
+def test_dot_segments_alone_stay_eligible(text):
+    assert must_stay_off_spark(text) is False
