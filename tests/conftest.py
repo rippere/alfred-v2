@@ -22,6 +22,15 @@ def _fresh_ollama_guard():
 
 
 @pytest.fixture(autouse=True)
+def _no_machine_spark_env(tmp_path, monkeypatch):
+    """No test reads this machine's ~/.config/spark/env or SPARK_* variables, so a
+    local run behaves like CI. A test that loads a Spark vault sets SPARK_BASE_URL."""
+    for name in ("SPARK_API_KEY", "SPARK_BASE_URL", "SPARK_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("alfred.config.SPARK_ENV_PATH", tmp_path / "no-spark-env")
+
+
+@pytest.fixture(autouse=True)
 def _fresh_spark_breaker():
     from alfred.core import local_llm
 

@@ -181,7 +181,9 @@ EXPECTED_DATA_DIR = {
 
 
 @pytest.mark.parametrize("config_name", sorted(EXPECTED))
-def test_real_config_loads_with_expected_effective_values(config_name):
+def test_real_config_loads_with_expected_effective_values(config_name, monkeypatch):
+    # The Spark vaults take their URL from SPARK_BASE_URL; the repo never names the host.
+    monkeypatch.setenv("SPARK_BASE_URL", "https://spark.test.ts.net:8000/v1")
     src = REPO_ROOT / config_name
     assert src.exists(), f"{config_name} missing from repo root"
 
