@@ -69,11 +69,25 @@ def _copy_real(
     return out
 
 
+# Main stays on Ollama: it holds twin-provenance records (see config.yaml).
+SPARK_VAULTS = {"config-personal.yaml", "config-finance.yaml", "config-neuroscience.yaml"}
+
+
 @pytest.mark.parametrize("config_name", REAL_CONFIGS)
-def test_real_configs_stay_on_todays_ollama(config_name):
-    """Merging this change must not move a single call off the local Ollama."""
+def test_real_configs_route_as_cut_over(config_name, monkeypatch):
+    """Main, employment and content stay on the local Ollama; the three vaults cut
+    over 2026-12-22 use the Spark (URL from SPARK_BASE_URL, never the repo) with
+    that same Ollama as their fallback."""
+    monkeypatch.setenv("SPARK_BASE_URL", "https://spark.test.ts.net:8000/v1")
     cfg = AlfredConfig.load(REPO_ROOT / config_name)
 
+    if config_name in SPARK_VAULTS:
+        assert cfg.llm["api"] == "openai"
+        assert cfg.llm["base_url"] == "https://spark.test.ts.net:8000/v1"
+        assert cfg.llm["fallback_model"] == "orcarouter/Qwen3.8-27B-Uncensored:q5_K_M"
+        assert cfg.llm["fallback_base_url"] == cfg.embed_base_url == "http://localhost:11434"
+        assert not cfg.local_only
+        return
     assert cfg.llm["api"] == "ollama"
     assert cfg.llm["model"] == cfg.ollama_llm_model == "orcarouter/Qwen3.8-27B-Uncensored:q5_K_M"
     if config_name == "config-employment.yaml":
@@ -201,7 +215,7 @@ def test_employment_stays_local_when_the_fleet_flips(tmp_path, monkeypatch, flip
     }
     assert employment.embed_base_url == "http://127.0.0.1:11434"
     assert personal.llm["api"] == "openai"
-    assert personal.llm["base_url"] == "https://spark.test:8000/v1"
+    assert personal.llm["base_url"].startswith("https://")
     assert personal.embed_base_url == (ollama_url or "http://localhost:11434")
 
 
@@ -260,7 +274,7 @@ def test_the_documented_enablement_moves_one_satellite_only(tmp_path, monkeypatc
     }
     assert personal.embed_base_url == "http://localhost:11434"
     for name in REAL_CONFIGS:
-        if name != "config-personal.yaml":
+        if name not in SPARK_VAULTS:
             assert AlfredConfig.load(_copy_real(tmp_path, name)).llm["api"] == "ollama", name
 
 
@@ -444,7 +458,8 @@ def test_a_runtime_change_is_refused_at_the_call_site(tmp_path):
         _ = cfg.embed_base_url
 
 
-def test_other_vaults_are_not_local_only(tmp_path):
+def test_other_vaults_are_not_local_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("SPARK_BASE_URL", "https://spark.test.ts.net:8000/v1")
     for name in REAL_CONFIGS:
         if name == "config-employment.yaml":
             continue

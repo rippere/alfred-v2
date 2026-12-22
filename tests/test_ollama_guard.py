@@ -143,8 +143,9 @@ def test_a_runtime_model_change_is_refused_at_the_call_site(tmp_path):
         _ = cfg.embed_base_url
 
 
-def test_other_vaults_may_still_name_any_model(tmp_path):
+def test_other_vaults_may_still_name_any_model(tmp_path, monkeypatch):
     """The name check is the carve-out's, not a fleet rule."""
+    monkeypatch.setenv("SPARK_BASE_URL", "https://spark.test.ts.net:8000/v1")
     base = yaml.safe_load((REPO_ROOT / "config-base.yaml").read_text())
     base["ollama"]["llm_model"] = "gpt-oss:120b-cloud"
     (tmp_path / "config-base.yaml").write_text(yaml.safe_dump(base))
@@ -152,7 +153,9 @@ def test_other_vaults_may_still_name_any_model(tmp_path):
     raw["vault"]["path"] = str(tmp_path / "vault-personal")
     (tmp_path / "config-personal.yaml").write_text(yaml.safe_dump(raw))
 
-    assert AlfredConfig.load(tmp_path / "config-personal.yaml").llm["model"] == "gpt-oss:120b-cloud"
+    cfg = AlfredConfig.load(tmp_path / "config-personal.yaml")
+    # personal uses the Spark; the Ollama model is its fallback
+    assert cfg.llm.get("fallback_model", cfg.llm["model"]) == "gpt-oss:120b-cloud"
 
 
 # ── completions: ask /api/show before sending ───────────────────────────────

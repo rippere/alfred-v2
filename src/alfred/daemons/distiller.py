@@ -89,6 +89,30 @@ _TAG_CANONICAL: dict[str, str] = {
 
 
 
+# The reply shape, enforced by the Spark (tabby json_schema); Ollama ignores it
+# and keeps format=json. Gate 2026-12-22: 1 of 10 unschema'd Spark replies
+# dropped the closing brace; 4 of 4 with the schema parsed.
+_ITEMS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "body": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["title", "body", "tags"],
+            },
+        }
+    },
+    "required": ["items"],
+}
+
+
 def _unwrap_learnings(value: object) -> list | None:
     """The reply's list of learnings, or None.
 
@@ -307,6 +331,7 @@ class DistillerDaemon(BaseDaemon):
                 user_text,
                 **self.cfg.llm,
                 json_mode=True,
+                schema=_ITEMS_SCHEMA,
                 max_tokens=512,
                 # The whole record, not just the truncated prompt: if any of it
                 # names twin data or /mnt/external/Employment, a Spark-enabled
