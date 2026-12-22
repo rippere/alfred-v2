@@ -254,7 +254,9 @@ def test_items_object_reply_is_unwrapped(tmp_path, monkeypatch):
 def test_unreadable_json_shape_is_counted_not_silent(tmp_path, monkeypatch):
     daemon = _make_daemon(tmp_path)
     _stub_vault(monkeypatch)
-    reply = {"title": "a-lone-object", "body": "no items key", "tags": []}
+    # A lone learning object is readable since #34; two competing lists are not.
+    item = {"title": "t", "body": "b", "tags": []}
+    reply = {"a": [item], "b": [item]}
     monkeypatch.setattr("alfred.daemons.distiller.complete", lambda *a, **kw: json.dumps(reply))
 
     with capture_logs() as logs:
@@ -470,21 +472,16 @@ def test_real_base_config_caps_the_distiller_at_200():
     assert cfg.distiller_max_files_per_sweep == 200
 
 
-REAL_CONFIGS = ("config.yaml", "config-content.yaml", "config-employment.yaml",
-                "config-finance.yaml", "config-neuroscience.yaml", "config-personal.yaml")
-
-
-def test_the_write_ramp_waits_for_an_explicit_flip(tmp_path, monkeypatch):
-    """Deploying this branch must not start the ~75-night topic/ write ramp
-    on its own (Ben's rule d): every real vault is on_demand, so runner.py
-    registers neither the 2am job nor the startup catch-up."""
+def test_on_demand_vault_registers_no_distiller_jobs(tmp_path, monkeypatch):
+    """The main vault is on_demand (Ben, 2026-12-15) until distiller output goes
+    through a review queue, so runner.py must register neither the 2am job nor
+    the startup catch-up for it. The satellite vaults inherit `scheduled`."""
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
     from alfred.runner import run_daemons
 
     repo = Path(__file__).resolve().parents[1]
-    for name in REAL_CONFIGS:
-        assert AlfredConfig.load(repo / name).distiller_mode == "on_demand", name
+    assert AlfredConfig.load(repo / "config.yaml").distiller_mode == "on_demand"
 
     class _Started(Exception):
         pass
@@ -506,7 +503,9 @@ def test_the_write_ramp_waits_for_an_explicit_flip(tmp_path, monkeypatch):
     (tmp_path / "config-base.yaml").write_text((repo / "config-base.yaml").read_text())
     vault = tmp_path / "vault"
     vault.mkdir()
-    (tmp_path / "config-x.yaml").write_text(f"vault:\n  path: {vault}\ndata_dir: ./data\n")
+    (tmp_path / "config-x.yaml").write_text(
+        f"vault:\n  path: {vault}\ndata_dir: ./data\ndistiller:\n  mode: on_demand\n"
+    )
     cfg = AlfredConfig.load(tmp_path / "config-x.yaml")
 
     with pytest.raises(_Started):
