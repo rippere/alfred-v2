@@ -78,6 +78,7 @@ _CONSUMED_KEYS: frozenset[tuple[str, ...]] = frozenset({
     ("janitor", "deep_interval_h"),
     ("janitor", "max_bytes_per_call"),
     ("janitor", "dedup_enabled"),
+    ("janitor", "dedup_max_merges_per_sweep"),
     ("janitor", "forget_enabled"),
     ("janitor", "forget_retrievability"),
     ("janitor", "forget_min_age_days"),
@@ -318,6 +319,8 @@ class AlfredConfig:
     janitor_deep_interval_h: int = 24
     janitor_max_bytes_per_call: int = 8000
     janitor_dedup_enabled: bool = False
+    # Cap per sweep so a bad similarity match can't collapse a whole vault.
+    janitor_dedup_max_merges_per_sweep: int = 20
     # Retention (forgetting) sweep. OFF by default: it evicts vectors, and an
     # eviction policy that turns itself on unannounced against 28 GB of
     # embeddings is not something a config default should decide for you.
@@ -668,6 +671,9 @@ class AlfredConfig:
             cfg.janitor_deep_interval_h = j.get("deep_interval_h", cfg.janitor_deep_interval_h)
             cfg.janitor_max_bytes_per_call = j.get("max_bytes_per_call", cfg.janitor_max_bytes_per_call)
             cfg.janitor_dedup_enabled = j.get("dedup_enabled", cfg.janitor_dedup_enabled)
+            cfg.janitor_dedup_max_merges_per_sweep = j.get(
+                "dedup_max_merges_per_sweep", cfg.janitor_dedup_max_merges_per_sweep
+            )
             cfg.janitor_forget_enabled = j.get("forget_enabled", cfg.janitor_forget_enabled)
             cfg.janitor_forget_retrievability = j.get(
                 "forget_retrievability", cfg.janitor_forget_retrievability
