@@ -16,8 +16,11 @@ weekly dedup) cannot block the scheduling of any other.
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import signal
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import time
 
@@ -85,6 +88,44 @@ async def final_save(state_store, timeout_s: float) -> bool:
         return False
     log.info("alfred.final_save", elapsed_s=round(time.monotonic() - started, 2))
     return True
+
+
+def snapshot_state(data_dir, now: datetime | None = None, min_interval_h: float = 24) -> Path | None:
+    """Copy state.json to state.json.backup-YYYYMMDD-HHMMSS if due.
+
+    Only snapshots when state.json parses as JSON and the newest existing
+    backup (by mtime) is at least ``min_interval_h`` hours old. Written via a
+    temp file + os.replace so a backup is never partial. Returns the new path.
+    """
+    data_dir = Path(data_dir)
+    now = datetime.now(timezone.utc) if now is None else now
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    state_path = data_dir / "state.json"
+    try:
+        body = state_path.read_bytes()
+        json.loads(body)
+    except (OSError, ValueError):
+        return None
+    backups = list(data_dir.glob("state.json.backup-*"))
+    if backups:
+        newest = max(b.stat().st_mtime for b in backups)
+        if now.timestamp() - newest < min_interval_h * 3600:
+            return None
+    dest = data_dir / f"state.json.backup-{now.astimezone(timezone.utc):%Y%m%d-%H%M%S}"
+    tmp = data_dir / f".{dest.name}.tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(body)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+    ts = now.timestamp()
+    os.utime(dest, (ts, ts))
+    log.info("alfred.state_snapshot", path=str(dest))
+    return dest
 
 
 async def run_daemons(cfg, only: set[str] | None = None) -> None:
@@ -316,7 +357,13 @@ async def run_daemons(cfg, only: set[str] | None = None) -> None:
         except Exception as e:
             log.warning("alfred.log_prune_failed", error=str(e))
 
-        # 3. Keep only the newest state.json.backup-* snapshots.  Names embed
+        # 3. Take a periodic state.json snapshot (at most once per 24h).
+        try:
+            snapshot_state(cfg.data_dir)
+        except Exception as e:
+            log.warning("alfred.state_snapshot_failed", error=str(e))
+
+        # 4. Keep only the newest state.json.backup-* snapshots.  Names embed
         # a YYYYMMDD-HHMMSS timestamp, so lexical order is chronological.
         try:
             backups = sorted(cfg.data_dir.glob("state.json.backup-*"))

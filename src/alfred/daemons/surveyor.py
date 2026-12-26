@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -70,6 +71,19 @@ def cluster_labels(vectors, min_cluster_size: int, min_samples: int):
         copy=False,
     ).fit_predict(x)
     return labels
+
+
+def _cluster_fingerprint(
+    paths: list[str], vectors, min_cluster_size: int, min_samples: int
+) -> str:
+    """Digest of everything the HDBSCAN labels depend on, row order included."""
+    import numpy as np
+
+    x = np.ascontiguousarray(vectors)
+    header = json.dumps([paths, x.shape, x.dtype.str, min_cluster_size, min_samples])
+    h = hashlib.sha256(header.encode())
+    h.update(x)  # buffer protocol: no copy of the matrix
+    return h.hexdigest()
 
 
 def _cluster_child(conn, vectors, min_cluster_size: int, min_samples: int) -> None:
@@ -143,6 +157,9 @@ def cluster_labels_isolated(
 
 class SurveyorDaemon(BaseDaemon):
     name = "surveyor"
+
+    # (input fingerprint, labels) of the last successful HDBSCAN run.
+    _last_labels: tuple[str, list[int]] | None = None
 
     def __init__(self, cfg, state, events, store: LanceDBStore) -> None:
         super().__init__(cfg, state, events)
@@ -300,6 +317,9 @@ class SurveyorDaemon(BaseDaemon):
 
             chunk_ids: list[str] = []
             rows: list[dict] = []
+            # Catch-all notes stay out of the keyword index (text NULL): a note
+            # this long matches almost any term. Same rule as fts-backfill.
+            keyword_indexed = len(chunks) <= getattr(self.cfg, "keyword_index_max_chunks", 500)
             try:
                 for chunk_id, text in chunks:
                     # Sanitize chunk_id to avoid Milvus apostrophe bug
@@ -315,6 +335,7 @@ class SurveyorDaemon(BaseDaemon):
                         "record_type": record.record_type,
                         "name": record.frontmatter.get("name", rel_path),
                         "chunk_index": len(chunk_ids),
+                        "text": text if keyword_indexed else None,
                     })
                     chunk_ids.append(safe_id)
             except EmbeddingBackendUnavailable as e:
@@ -442,9 +463,16 @@ class SurveyorDaemon(BaseDaemon):
             if len(paths) < min_cluster_size:
                 return None
 
-            labels = cluster_labels_isolated(
-                vectors, min_cluster_size, min_samples, timeout_s=timeout_s
+            fingerprint = _cluster_fingerprint(
+                paths, vectors, min_cluster_size, min_samples
             )
+            if self._last_labels is not None and self._last_labels[0] == fingerprint:
+                labels = self._last_labels[1]
+            else:
+                labels = [int(c) for c in cluster_labels_isolated(
+                    vectors, min_cluster_size, min_samples, timeout_s=timeout_s
+                )]
+                self._last_labels = (fingerprint, labels)
 
             cluster_members: dict[int, list[str]] = {}
             path_labels: list[tuple[str, int]] = []
