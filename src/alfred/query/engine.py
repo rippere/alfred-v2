@@ -72,7 +72,7 @@ class SynthesisUnavailable(RuntimeError):
 @dataclass
 class QueryOptions:
     top_k: int = 8
-    use_hopfield: bool = True
+    use_hopfield: bool = False
     use_graph: bool = True
     use_ebbinghaus: bool = True
     include_synthesis: bool = False

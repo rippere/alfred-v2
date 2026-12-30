@@ -13,7 +13,7 @@ from typing import Any
 DEFAULT_TOP_K = 8
 
 # Retrieval-pipeline toggles.
-USE_HOPFIELD = True
+USE_HOPFIELD = False
 USE_GRAPH = True
 INCLUDE_INBOX = False
 

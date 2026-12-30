@@ -102,9 +102,9 @@ def _chunk_text(vault_path: Path, chunk_id: str, cache: ChunkCache | None = None
     except ValueError:
         return None
     full = vault_path / rel_path
-    if not full.exists():
-        return None
     try:
+        if not full.exists():
+            return None
         if cache is not None and rel_path in cache:
             chunks = cache[rel_path]
         else:
