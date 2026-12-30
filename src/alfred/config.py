@@ -78,6 +78,7 @@ _CONSUMED_KEYS: frozenset[tuple[str, ...]] = frozenset({
     ("janitor", "deep_interval_h"),
     ("janitor", "max_bytes_per_call"),
     ("janitor", "dedup_enabled"),
+    ("janitor", "dedup_max_merges_per_sweep"),
     ("janitor", "forget_enabled"),
     ("janitor", "forget_retrievability"),
     ("janitor", "forget_min_age_days"),
@@ -318,6 +319,8 @@ class AlfredConfig:
     janitor_deep_interval_h: int = 24
     janitor_max_bytes_per_call: int = 8000
     janitor_dedup_enabled: bool = False
+    # Cap per sweep so a bad similarity match can't collapse a whole vault.
+    janitor_dedup_max_merges_per_sweep: int = 20
     # Retention (forgetting) sweep. OFF by default: it evicts vectors, and an
     # eviction policy that turns itself on unannounced against 28 GB of
     # embeddings is not something a config default should decide for you.
@@ -391,6 +394,23 @@ class AlfredConfig:
     # BM25 match to the query, then activation. 0 or None scores every
     # candidate (the pre-cap behaviour).
     rerank_pool: int | None = RERANK_POOL_DEFAULT
+    # Gated keyword retrieval (LanceDB native full-text index fused with dense
+    # search; see alfred.query.keyword). The pass runs only when the query has
+    # a rare token (identifier, file name, env var, quoted string, error name)
+    # and the table has the text column + FTS index, so it is a no-op until
+    # `alfred fts-backfill --apply` has run. Queries without a rare token are
+    # ranked exactly as before.
+    keyword_search_enabled: bool = True
+    # Reciprocal-rank-fusion constant (score = sum 1/(k + rank)).
+    keyword_rrf_k: int = 60
+    # Candidates taken from each list (dense, keyword) before note-level fusion
+    # down to top_k. Only used on the gated path.
+    keyword_fusion_pool: int = 50
+    # Notes with more chunks than this are left out of the keyword index (text
+    # stored as NULL). A catch-all note matches almost any term; measured
+    # 2026-12: p99.9 is ~54 chunks, the one outlier ~13.7k. Changing this needs
+    # a re-run of `alfred fts-backfill --apply --refill`.
+    keyword_index_max_chunks: int = 500
     # DEPRECATED / UNSUPPORTED: bm25_only enables a lightweight query mode that
     # skips Milvus/Ollama entirely and searches only the stored BM25 corpus at
     # bm25_path. That corpus is a frozen, point-in-time snapshot — it is built
@@ -413,6 +433,26 @@ class AlfredConfig:
 
     # Consolidator
     consolidator_min_interval_s: int = 1800
+
+    # Curator: inbox files tagged `<!-- alfred:source TAG -->` with a TAG listed
+    # here are transient alerts — archived to inbox/processed/ without
+    # classification or vault record creation.
+    curator_transient_sources: list[str] = field(
+        default_factory=lambda: ["alfred_watchdog", "lancedb_quarantine"]
+    )
+
+    # Health thresholds (alfred.core.health). Dataclass defaults only — not
+    # read from YAML. A check is YELLOW at >= *_yellow and RED at >= *_red
+    # (janitor sweep age: strictly greater than).
+    health_lancedb_versions_yellow: int = 500
+    health_lancedb_versions_red: int = 2000
+    health_log_bytes_yellow: int = 50 * 1024 * 1024
+    health_log_bytes_red: int = 100 * 1024 * 1024
+    # Janitor sweeps hourly; 26 h tolerates a missed deep cycle plus slack.
+    health_janitor_age_h_yellow: float = 2.0
+    health_janitor_age_h_red: float = 26.0
+    health_inbox_backlog_yellow: int = 20
+    health_inbox_backlog_red: int = 100
 
     # Synthesis runs on the local model (ollama_llm_model above). The former
     # anthropic_model / openrouter_model keys were removed with the cloud chain.
@@ -631,6 +671,9 @@ class AlfredConfig:
             cfg.janitor_deep_interval_h = j.get("deep_interval_h", cfg.janitor_deep_interval_h)
             cfg.janitor_max_bytes_per_call = j.get("max_bytes_per_call", cfg.janitor_max_bytes_per_call)
             cfg.janitor_dedup_enabled = j.get("dedup_enabled", cfg.janitor_dedup_enabled)
+            cfg.janitor_dedup_max_merges_per_sweep = j.get(
+                "dedup_max_merges_per_sweep", cfg.janitor_dedup_max_merges_per_sweep
+            )
             cfg.janitor_forget_enabled = j.get("forget_enabled", cfg.janitor_forget_enabled)
             cfg.janitor_forget_retrievability = j.get(
                 "forget_retrievability", cfg.janitor_forget_retrievability

@@ -921,6 +921,77 @@ def graph_repair(
     )
 
 
+@app.command("fts-backfill")
+def fts_backfill(
+    config: Path = typer.Option(_DEFAULT_CONFIG, "--config", "-c"),
+    apply: bool = typer.Option(
+        False, "--apply", help="Actually write. Without this, nothing is changed."
+    ),
+    refill: bool = typer.Option(
+        False, "--refill",
+        help="Recompute text for every row, not just NULL ones (after changing "
+             "keyword_index_max_chunks).",
+    ),
+    drop: bool = typer.Option(
+        False, "--drop", help="Roll back: drop the keyword index and the text column."
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
+):
+    """Add (or top up) the keyword-search text column and its full-text index.
+
+    Dry run by default. Re-chunks each note from the vault the way the surveyor
+    does and stores the chunk text beside its vector, then builds LanceDB's
+    full-text index. Idempotent: a second run only fills rows still missing
+    text. Vectors are never rewritten when the column is first added. Stop the
+    daemons (`alfred down`) first so no writer races the schema change.
+    """
+    import dataclasses
+    import json as _json
+
+    from alfred.store.fts_backfill import backfill, drop_keyword_index
+    from alfred.store.lancedb_store import LanceDBStore
+
+    cfg = _load(config)
+    vector_store = LanceDBStore(
+        uri=cfg.lancedb_uri,
+        collection=cfg.milvus_collection,
+        dims=cfg.embed_dims,
+    )
+    if drop:
+        if not apply:
+            console.print("[dim]--drop is a write: re-run with --drop --apply.[/dim]")
+            return
+        changed = drop_keyword_index(vector_store)
+        console.print(
+            "[green]dropped[/green] keyword index and text column" if changed
+            else "[dim]nothing to drop[/dim]"
+        )
+        return
+
+    rep = backfill(
+        vector_store, cfg.vault_path, cfg.keyword_index_max_chunks,
+        apply=apply, refill=refill,
+    )
+    if json_out:
+        console.print_json(_json.dumps(dataclasses.asdict(rep)))
+        return
+    console.print(
+        f"[bold]{rep.rows}[/bold] row(s) in {rep.notes} note(s); "
+        f"text column {'present' if rep.had_column else 'absent'}, "
+        f"index {'present' if rep.had_index else 'absent'}"
+    )
+    console.print(
+        f"{'wrote' if rep.applied else 'would write'} [bold]{rep.to_write}[/bold] row(s) "
+        f"({rep.with_text} with text); left out: {rep.excluded_notes} note(s) / "
+        f"{rep.excluded_rows} row(s) over {cfg.keyword_index_max_chunks} chunks, "
+        f"{rep.unmatched_rows} stale chunk id(s), {rep.unreadable_notes} unreadable note(s)"
+    )
+    if rep.applied:
+        console.print(f"[green]full-text index {rep.index_action}[/green]")
+    else:
+        console.print("\n[dim]Dry run — nothing changed. Re-run with --apply to write.[/dim]")
+
+
 @app.command()
 def mcp(
     config: Path = typer.Option(_DEFAULT_CONFIG, "--config", "-c"),

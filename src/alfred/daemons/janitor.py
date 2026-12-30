@@ -702,7 +702,8 @@ class JanitorDaemon(BaseDaemon):
 
         Uses difflib.SequenceMatcher on file bodies: if ratio > 0.85 and both files
         are in the same directory, the shorter file's unique content is appended to
-        the longer file, then the shorter is deleted.
+        the longer file, then the shorter is moved to _archived/dedup/<rel>.
+        Stops after janitor_dedup_max_merges_per_sweep merges.
 
         Runs at most once per week. Writes a summary to inbox/dedup-report-{date}.md.
         """
@@ -727,6 +728,7 @@ class JanitorDaemon(BaseDaemon):
 
         self.log.info("janitor.dedup_sweep.start")
         merged_count = 0
+        max_merges = self.cfg.janitor_dedup_max_merges_per_sweep
         merge_log: list[str] = []
 
         # Group all markdown files by their parent directory.
@@ -753,6 +755,8 @@ class JanitorDaemon(BaseDaemon):
 
         # Compare pairs within each directory
         for dir_key, files in dir_files.items():
+            if merged_count >= max_merges:
+                break
             await asyncio.sleep(0)  # yield to event loop between directories
             if len(files) < 2:
                 continue
@@ -761,6 +765,8 @@ class JanitorDaemon(BaseDaemon):
             checked: set[str] = set()
 
             for i, fa in enumerate(files_sorted):
+                if merged_count >= max_merges:
+                    break
                 if i % 20 == 0:
                     await asyncio.sleep(0)  # yield every 20 files
                 if str(fa) in checked:
@@ -776,6 +782,8 @@ class JanitorDaemon(BaseDaemon):
                     continue
 
                 for fb in files_sorted[i + 1:]:
+                    if merged_count >= max_merges:
+                        break
                     if str(fb) in checked:
                         continue
                     try:
@@ -821,10 +829,16 @@ class JanitorDaemon(BaseDaemon):
                             self.log.warning("janitor.dedup_merge_error", keeper=keeper.name, error=str(e))
                             continue
 
-                    # Delete duplicate
+                    # Archive duplicate (never overwrite an earlier archive)
                     try:
                         dupe_rel = str(dupe.relative_to(vault_path)).replace("\\", "/")
-                        dupe.unlink()
+                        dest = vault_path / "_archived" / "dedup" / dupe_rel
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        n = 1
+                        while dest.exists():
+                            dest = dest.with_name(f"{dupe.stem}-{n}{dupe.suffix}")
+                            n += 1
+                        dupe.rename(dest)
                         # Prune from state and vector store — mirrors surveyor's
                         # deletion path so a deduped file doesn't leave orphaned
                         # LanceDB embeddings behind.
@@ -839,6 +853,9 @@ class JanitorDaemon(BaseDaemon):
                         )))
                     except Exception as e:
                         self.log.warning("janitor.dedup_delete_error", path=dupe.name, error=str(e))
+
+        if merged_count >= max_merges:
+            self.log.warning("janitor.dedup_capped", merged=merged_count, cap=max_merges)
 
         # Update last_dedup timestamp on state (field now declared in PipelineState)
         state.last_dedup = datetime.now(timezone.utc).isoformat()
