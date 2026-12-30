@@ -114,8 +114,9 @@ BASE_IGNORE_DIRS = ["inbox", "wiki", "_archived", "_templates", "_bases", ".obsi
 EXPECTED: dict[str, dict[str, object]] = {
     "config.yaml": {
         "vault_path": Path("/mnt/external/obsidian-vault"),
-        # Wholesale replacement since #35: the base list minus "wiki" (wiki/ is indexed)
-        "ignore_dirs": [d for d in BASE_IGNORE_DIRS if d != "wiki"],
+        # Wholesale replacement since #35: the base list minus "wiki" (wiki/ is indexed),
+        # plus the decision review queue, which must never be indexed
+        "ignore_dirs": [d for d in BASE_IGNORE_DIRS if d != "wiki"] + ["_review"],
         "api_max_calls_per_day": 500,              # from base
         "api_warn_at_calls": 400,
         "janitor_sweep_interval_s": 14400,         # from base
