@@ -377,7 +377,7 @@ def query(
     config: Path = typer.Option(_DEFAULT_CONFIG, "--config", "-c"),
     top_k: int = typer.Option(8, "--top-k", "-k"),
     synthesis: bool = typer.Option(False, "--synthesis", "-s", help="Include LLM synthesis"),
-    no_hopfield: bool = typer.Option(False, "--no-hopfield", help="Skip Hopfield refinement"),
+    hopfield: bool = typer.Option(False, "--hopfield/--no-hopfield", help="Run Hopfield refinement"),
     no_graph: bool = typer.Option(False, "--no-graph", help="Skip graph spreading activation"),
     include_inbox: bool = typer.Option(False, "--include-inbox", help="Include inbox/ in results"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show per-step timing"),
@@ -394,7 +394,7 @@ def query(
     engine = QueryEngine(cfg)
     opts = QueryOptions(
         top_k=top_k,
-        use_hopfield=not no_hopfield,
+        use_hopfield=hopfield,
         use_graph=not no_graph,
         include_synthesis=synthesis,
         include_inbox=include_inbox,
