@@ -1,15 +1,14 @@
 #!/bin/bash
-# Alfred watchdog — 3-tier recovery for all alfred services.
-# Tier 1: auto-fix (stale PID clear + restart)
-# Tier 2: claude healing agent (non-interactive claude -p)
-# Tier 3: inbox alert — human escalation only if Claude also fails
+# Alfred watchdog — restart, then alert, for all alfred services.
+# 1. Auto-fix: clear a stale PID file and restart the unit (every run).
+# 2. Inbox alert: one note when a unit first fails to restart, one when it
+#    recovers. Runs in between stay quiet.
 # Runs every 5 minutes via alfred-watchdog.timer.
 
 set -euo pipefail
 
 INBOX="/mnt/external/obsidian-vault/inbox"
 WORK_DIR="/home/rippere/alfred-v2"
-CLAUDE_BIN="$(which claude 2>/dev/null || echo "")"
 
 # ── dead-man's switch heartbeat ───────────────────────────────────────────────
 # Touched at the start of EVERY run (including game-guard early exits) so a
@@ -19,6 +18,11 @@ CLAUDE_BIN="$(which claude 2>/dev/null || echo "")"
 HEARTBEAT_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/alfred/watchdog.heartbeat"
 mkdir -p "$(dirname "$HEARTBEAT_FILE")"
 touch "$HEARTBEAT_FILE"
+
+# Units with an open incident (alert note already written), one per line.
+# Written and read only by this script.
+ALERTED_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/alfred/watchdog.alerted"
+touch "$ALERTED_FILE"
 
 # ── game-guard awareness ──────────────────────────────────────────────────────
 # ollama-game-guard intentionally pauses the alfred fleet while a game runs and
@@ -40,7 +44,7 @@ _game_active() {
     return 1
 }
 if _game_active; then
-    echo "[watchdog] game active — fleet intentionally paused by game-guard; skipping all tiers"
+    echo "[watchdog] game active — fleet intentionally paused by game-guard; skipping"
     exit 0
 fi
 
@@ -80,49 +84,6 @@ _clear_stale_pid() {
     fi
 }
 
-_tier2_claude_heal() {
-    local svc="$1"
-    local pid_file="$2"
-
-    if [[ -z "$CLAUDE_BIN" ]]; then
-        echo "[watchdog] claude CLI not found — skipping tier 2"
-        return 1
-    fi
-
-    echo "[watchdog] ${svc}: invoking Claude healing agent (tier 2)..."
-
-    local journal
-    journal=$(journalctl --user -u "${svc}.service" --no-pager -n 40 2>&1 || true)
-
-    local prompt
-    prompt="You are an automated healer for alfred systemd services. The service '${svc}.service' is not active.
-
-Journal (last 40 lines):
-${journal}
-
-PID file path (may or may not exist): ${pid_file}
-
-Your job:
-1. Read the journal output above and identify the failure cause
-2. If a stale PID file exists at the path above, check if the PID is alive: run 'kill -0 \$(cut -d: -f1 < ${pid_file} 2>/dev/null)' — if dead, remove it
-3. Run: systemctl --user reset-failed ${svc}.service
-4. Run: systemctl --user start ${svc}.service
-5. Wait 4 seconds, then check: systemctl --user is-active ${svc}.service
-6. If still not active, try one more diagnostic step based on the journal error
-7. Final check: output exactly 'HEALED' if the service is now active, or 'FAILED: <reason>' if not
-
-Only use Bash tool. Be concise. This runs unattended."
-
-    local result
-    result=$(CLAUDECODE="" "$CLAUDE_BIN" --dangerously-skip-permissions -p "$prompt" 2>&1 | tail -5 || true)
-    echo "[watchdog] Claude result: $result"
-
-    # Check if service came up regardless of Claude's output
-    local post_status
-    post_status=$(systemctl --user is-active "${svc}.service" 2>/dev/null || echo "unknown")
-    [[ "$post_status" == "active" ]]
-}
-
 _alert_inbox() {
     local svc="$1"
     local detail="$2"
@@ -133,14 +94,35 @@ _alert_inbox() {
 <!-- alfred:source alfred_watchdog -->
 # Alfred Watchdog Alert — ${ts}
 
-Service **${svc}** could not be recovered by auto-fix or Claude healer.
-Manual intervention required.
+Service **${svc}** is down and a restart did not bring it back.
+Manual intervention required. The watchdog keeps retrying every 5 minutes and
+writes one more note when the service recovers.
 
 \`\`\`
 ${detail}
 \`\`\`
 EOF
     echo "[watchdog] Inbox alert written: alfred-watchdog-alert-${ts}.md"
+}
+
+_is_alerted() { grep -qxF -- "$1" "$ALERTED_FILE"; }
+
+# Close the unit's incident, if one is open: note the recovery, then forget it.
+_note_recovery() {
+    local svc="$1"
+    _is_alerted "$svc" || return 0
+    local ts
+    ts=$(date +%Y-%m-%d-%H%M%S)
+    mkdir -p "$INBOX"
+    cat > "$INBOX/alfred-watchdog-recovered-${svc}-${ts}.md" << EOF
+<!-- alfred:source alfred_watchdog -->
+# Alfred Watchdog Recovery — ${ts}
+
+Service **${svc}** is active again. No action needed.
+EOF
+    grep -vxF -- "$svc" "$ALERTED_FILE" > "$ALERTED_FILE.tmp" || true
+    mv "$ALERTED_FILE.tmp" "$ALERTED_FILE"
+    echo "[watchdog] ${svc}: recovered — recovery note written"
 }
 
 HEALED=0
@@ -151,46 +133,36 @@ for svc in "${!SERVICES[@]}"; do
     status=$(systemctl --user is-active "${svc}.service" 2>/dev/null || echo "unknown")
 
     if [[ "$status" == "active" ]]; then
+        _note_recovery "$svc"
         continue
     fi
 
     echo "[watchdog] ${svc}: status=${status}"
 
-    # ── Tier 1: stale PID clear + restart ────────────────────────────────────
-    echo "[watchdog] ${svc}: tier 1 — stale PID clear + restart"
+    # ── Stale PID clear + restart ────────────────────────────────────────────
+    echo "[watchdog] ${svc}: stale PID clear + restart"
     _clear_stale_pid "$pid_file"
     systemctl --user reset-failed "${svc}.service" 2>/dev/null || true
     systemctl --user start "${svc}.service" 2>/dev/null || true
     sleep 4
 
-    tier1_status=$(systemctl --user is-active "${svc}.service" 2>/dev/null || echo "unknown")
-    if [[ "$tier1_status" == "active" ]]; then
-        echo "[watchdog] ${svc}: healed by tier 1"
+    restart_status=$(systemctl --user is-active "${svc}.service" 2>/dev/null || echo "unknown")
+    if [[ "$restart_status" == "active" ]]; then
+        echo "[watchdog] ${svc}: healed by restart"
+        _note_recovery "$svc"
         HEALED=$((HEALED + 1))
         continue
     fi
 
-    # ── Tier 2: Claude healing agent ─────────────────────────────────────────
-    # Narrowed to alfred-finance only — the one failure signature tier 2 has
-    # actually fixed (4/46 successes overall, all alfred-finance). Every other
-    # service goes straight tier 1 → tier 3; each tier-2 run is a live costed
-    # API call.
-    # (matches both the pre-migration named unit and the alfred@ template form)
-    if [[ "$svc" == "alfred-finance" || "$svc" == "alfred@finance" ]]; then
-        echo "[watchdog] ${svc}: tier 1 failed — escalating to Claude healer (tier 2)"
-        if _tier2_claude_heal "$svc" "$pid_file"; then
-            echo "[watchdog] ${svc}: healed by Claude (tier 2)"
-            HEALED=$((HEALED + 1))
-            continue
-        fi
+    # ── Inbox alert, once per incident ───────────────────────────────────────
+    if _is_alerted "$svc"; then
+        echo "[watchdog] ${svc}: restart failed — still down, already alerted"
     else
-        echo "[watchdog] ${svc}: tier 1 failed — tier 2 skipped (claude healer reserved for alfred-finance)"
+        echo "[watchdog] ${svc}: restart failed — alerting inbox"
+        detail=$(systemctl --user status "${svc}.service" --no-pager -n 30 2>&1 || true)
+        _alert_inbox "$svc" "$detail"
+        echo "$svc" >> "$ALERTED_FILE"
     fi
-
-    # ── Tier 3: inbox alert — human escalation ───────────────────────────────
-    echo "[watchdog] ${svc}: all recovery tiers failed — alerting inbox (tier 3)"
-    detail=$(systemctl --user status "${svc}.service" --no-pager -n 30 2>&1 || true)
-    _alert_inbox "$svc" "$detail"
     FAILED=$((FAILED + 1))
 done
 

@@ -56,6 +56,9 @@ log = structlog.get_logger()
 # workstream — new intervals live here as constants per the split design.)
 SESSION_ARCHIVE_INTERVAL_H = 24
 
+# Delay before the first housekeeping run (log rotation, state snapshot).
+HOUSEKEEPING_FIRST_RUN_DELAY = timedelta(minutes=2)
+
 
 def final_save_timeout(signal_at: float | None, now: float | None = None) -> float:
     """Seconds the final save may take, given when the stop signal was handled."""
@@ -201,6 +204,8 @@ async def run_daemons(cfg, only: set[str] | None = None) -> None:
     # Per-job misfire grace: how long past its slot a job may still fire.
     # Scaled to the job's cadence — a daily/weekly job losing its slot to a
     # busy loop should still run hours later, while a 60s poll should not.
+    # Every job must set one: APScheduler's default is 1 second, and this loop
+    # is routinely several seconds late.
     GRACE_FAST = 300        # sub-hourly jobs: tolerate 5-minute slippage
     GRACE_HOURLY = 900      # hourly jobs: tolerate 15 minutes
     GRACE_DAILY = 3600      # daily jobs: tolerate 1 hour
@@ -280,6 +285,7 @@ async def run_daemons(cfg, only: set[str] | None = None) -> None:
                     "date",
                     run_date=datetime.now(timezone.utc) + timedelta(minutes=10),
                     id="distiller_catchup",
+                    misfire_grace_time=GRACE_DAILY,
                 )
                 log.info("distiller.catchup_scheduled", last_run=last_run_ts)
         else:
@@ -313,6 +319,7 @@ async def run_daemons(cfg, only: set[str] | None = None) -> None:
         id="periodic_save",
         max_instances=1,
         coalesce=True,
+        misfire_grace_time=GRACE_FAST,
     )
 
     # ── Hourly housekeeping: log rotation + retention ──────────────────────────
@@ -377,6 +384,8 @@ async def run_daemons(cfg, only: set[str] | None = None) -> None:
         # stat()/copy can touch a large file — keep it off the event loop.
         await anyio.to_thread.run_sync(_housekeeping)
 
+    # First run shortly after start, not one interval later: a daemon that
+    # restarts more often than hourly would otherwise never get here.
     scheduler.add_job(
         _housekeeping_job,
         "interval",
@@ -384,6 +393,8 @@ async def run_daemons(cfg, only: set[str] | None = None) -> None:
         id="housekeeping",
         max_instances=1,
         coalesce=True,
+        misfire_grace_time=GRACE_HOURLY,
+        next_run_time=datetime.now(timezone.utc) + HOUSEKEEPING_FIRST_RUN_DELAY,
     )
 
     # ── Event drain task ───────────────────────────────────────────────────────
