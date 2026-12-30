@@ -379,7 +379,9 @@ class ConsolidatorDaemon(BaseDaemon):
             await self.save_state()
 
     async def _synthesize_cluster(self, cluster: ClusterState, vault_path: Path) -> str | None:
-        """Build a synthesis/ page from a cluster's learn/ members, then mark them absorbed.
+        """Build a synthesis/ page from a cluster's non-generated members.
+
+        Sources with active or missing status are then marked absorbed.
 
         Returns the page's path; "" when the members hold nothing to
         synthesize (none readable, or all daemon output), which stays true
@@ -390,10 +392,21 @@ class ConsolidatorDaemon(BaseDaemon):
         """
         learn_entries: list[tuple[str, str, str]] = []  # (rel_path, name, body)
         read_failed = 0
-        for rel_path in cluster.member_files[:MAX_MEMBERS_IN_PROMPT]:
+        generated = 0
+        for rel_path in cluster.member_files:
+            # Cap after filtering, so generated members can't crowd out real ones.
+            if len(learn_entries) >= MAX_MEMBERS_IN_PROMPT:
+                break
             try:
                 rec = vault_read(vault_path, rel_path)
-                name = rec["frontmatter"].get("name") or rel_path.rsplit("/", 1)[-1].replace(".md", "")
+                fm = rec["frontmatter"]
+                # Synthesizing LLM output produces compounding noise, not knowledge.
+                if is_daemon_generated(
+                    rel_path, record_type=fm.get("type"), generated_by=fm.get("generated_by")
+                ):
+                    generated += 1
+                    continue
+                name = fm.get("name") or rel_path.rsplit("/", 1)[-1].replace(".md", "")
                 body = rec["body"].strip()
                 if body:
                     learn_entries.append((rel_path, name, body))
@@ -404,24 +417,19 @@ class ConsolidatorDaemon(BaseDaemon):
                 record_failure("consolidator.member_read_failed", error=e, path=rel_path)
 
         if not learn_entries:
-            # Nothing readable because reads failed (a mount hiccup): retry next
+            if generated:
+                self.log.info("consolidator.skip_all_daemon_sources",
+                              cluster=cluster.label, entries=generated)
+            # Nothing usable because reads failed (a mount hiccup): retry next
             # pass. "" would settle the cluster until its membership changes.
             return None if read_failed else ""
-
-        # Guard: if every source is daemon-generated content, skip synthesis.
-        # Synthesizing LLM output produces compounding noise, not knowledge.
-        human_sources = [p for p, _, _ in learn_entries if not is_daemon_generated(p)]
-        if not human_sources:
-            self.log.info("consolidator.skip_all_daemon_sources",
-                          cluster=cluster.label, entries=len(learn_entries))
-            return ""
 
         label = cluster.label[0] if cluster.label else "cluster"
         synthesis_body = await self._call_synthesis_llm(label, learn_entries)
         if not synthesis_body:
             return None
 
-        # Wikilinks pointing back to each learn/ source
+        # Wikilinks pointing back to each source
         source_links = [
             f"[[{rel.removesuffix('.md')}]]"
             for rel, _, _ in learn_entries
@@ -462,10 +470,13 @@ class ConsolidatorDaemon(BaseDaemon):
                 body=full_body,
             )
 
-        # Mark each learn/ file absorbed
+        # Mark sources absorbed, keeping any other status (final, draft, ...).
+        # Re-read: the status may have changed while the model was answering.
         for rel_path, _, _ in learn_entries:
             try:
-                vault_edit(vault_path, rel_path, set_fields={"status": "absorbed"})
+                status = vault_read(vault_path, rel_path)["frontmatter"].get("status")
+                if status in (None, "", "active"):
+                    vault_edit(vault_path, rel_path, set_fields={"status": "absorbed"})
             except Exception as e:
                 self.log.debug("consolidator.absorb_skip", path=rel_path, error=str(e))
 
