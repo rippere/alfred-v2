@@ -109,6 +109,12 @@ class CuratorDaemon(BaseDaemon):
             # re-dropped notes over 3 weeks before anyone noticed.
             process_key = f"{rel_str}#{content_hash}"
             if process_key in state.curator_processed:
+                # Already ingested, so only the archiving is left to do.
+                # Skipping it here would leave the file in the inbox for good.
+                try:
+                    self._archive_duplicate(md_file, processed_dir, content_hash)
+                except OSError as e:
+                    self.log.warning("curator.duplicate_archive_failed", path=rel_str, error=str(e))
                 continue
             if rel_str in state.curator_processed:
                 self.log.warning("curator.redrop_detected", path=rel_str)
@@ -137,6 +143,38 @@ class CuratorDaemon(BaseDaemon):
                 return
             except Exception as e:
                 self.log.warning("curator.ingest_error", path=rel_str, error=str(e))
+
+    def _archive_duplicate(self, md_file: Path, processed_dir: Path, content_hash: str) -> None:
+        """Clear an already-ingested file out of the inbox root.
+
+        Unlinks it only when processed/ holds a byte-identical copy under the
+        plain or hash-suffixed name; otherwise moves it into processed/ without
+        overwriting anything.
+        """
+        body = md_file.read_bytes()
+        if hashlib.sha256(body).hexdigest()[:16] != content_hash:
+            return  # rewritten since it was hashed; the next tick re-evaluates it
+
+        suffixed = processed_dir / f"{md_file.stem}.{content_hash}{md_file.suffix}"
+        for archived in (processed_dir / md_file.name, suffixed):
+            if archived.is_file() and archived.read_bytes() == body:
+                md_file.unlink()
+                action = "unlinked"
+                break
+        else:
+            archived = suffixed
+            n = 1
+            while archived.exists():
+                archived = processed_dir / f"{md_file.stem}.{content_hash}.{n}{md_file.suffix}"
+                n += 1
+            md_file.rename(archived)
+            action = "renamed"
+        self.log.info(
+            "curator.duplicate_archived",
+            source=md_file.name,
+            action=action,
+            archived_as=archived.name,
+        )
 
     def _give_up(self, md_file: Path, inbox_path: Path, content_hash: str, rel_str: str, count: int) -> None:
         """Park a file that repeatedly failed to classify in inbox/unclassified/ (never delete)."""

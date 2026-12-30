@@ -64,7 +64,8 @@ def test_process_inbox_ingests_and_records_content_hash_key(tmp_path):
 
 def test_process_inbox_skips_when_exact_process_key_already_recorded(tmp_path):
     """If the same path+content-hash pair is already in curator_processed,
-    the file must be left alone entirely — not re-ingested, not moved."""
+    the file must not be re-ingested. It is archived, not left in the inbox
+    (see test_curator_processed_key.py)."""
     daemon, state_store = _make_daemon(tmp_path)
     vault_path = daemon.cfg.vault_path
     inbox_file = vault_path / "inbox" / "drop.md"
@@ -75,8 +76,8 @@ def test_process_inbox_skips_when_exact_process_key_already_recorded(tmp_path):
 
     asyncio.run(daemon._process_inbox())
 
-    # Nothing new happened: file untouched, no vault record, no new key.
-    assert inbox_file.exists()
+    # No vault record, no new key; the file itself moved to processed/.
+    assert not inbox_file.exists()
     assert not (vault_path / "note" / "hello-world.md").exists()
     assert len(state_store.state.curator_processed) == 1
 
