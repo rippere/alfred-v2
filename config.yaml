@@ -11,6 +11,7 @@ vault:
     - _templates
     - _bases
     - .obsidian
+    - _review     # decision review queue: unreviewed candidates never enter the index (claude-config ops/consolidate)
 
 data_dir: ./data
 
