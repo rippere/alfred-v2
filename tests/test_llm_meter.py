@@ -23,7 +23,7 @@ def _records(d):
 
 
 def _ollama_ok(monkeypatch, body):
-    def fake_post(url, json=None, timeout=None):
+    def fake_post(url, json=None, timeout=None, **_kw):
         return httpx.Response(200, json=body, request=httpx.Request("POST", url))
     monkeypatch.setattr(local_llm.httpx, "post", fake_post)
 
@@ -58,7 +58,7 @@ def test_complete_json_attributes_the_real_caller(meter, monkeypatch):
 
 
 def test_unreachable_backend_is_recorded_and_still_raises(meter, monkeypatch):
-    def refuse(url, json=None, timeout=None):
+    def refuse(url, json=None, timeout=None, **_kw):
         raise httpx.ConnectError("refused", request=httpx.Request("POST", url))
     monkeypatch.setattr(local_llm.httpx, "post", refuse)
     with pytest.raises(local_llm.LocalLLMUnavailable):

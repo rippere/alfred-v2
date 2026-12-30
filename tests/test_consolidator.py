@@ -223,7 +223,7 @@ async def _noop_sleep(*_args, **_kwargs) -> None:
 
 
 class _FakeGenerate:
-    """Ollama /api/generate stand-in: counts label and synthesis prompts,
+    """local_llm.complete stand-in: counts label and synthesis prompts,
     and can run a hook mid-call (the surveyor reclustering meanwhile)."""
 
     def __init__(self) -> None:
@@ -231,8 +231,7 @@ class _FakeGenerate:
         self.syntheses: list[str] = []
         self.during_call = None
 
-    async def post(self, client, url, json=None, **kwargs):
-        prompt = json["prompt"]
+    def complete(self, system, prompt, **kwargs):
         if prompt.startswith("You are synthesizing"):
             self.syntheses.append(prompt)
             text = "## Insight\nA synthesis.\n\n## Evidence\nE.\n\n## Implications\nI.\n\n## Applicability\nA."
@@ -242,8 +241,7 @@ class _FakeGenerate:
         if self.during_call is not None:
             hook, self.during_call = self.during_call, None
             hook()
-        request = httpx.Request("POST", url)
-        return httpx.Response(200, json={"response": text}, request=request)
+        return text
 
 
 def _cluster_daemon(tmp_path, monkeypatch, n_members: int = 3):
@@ -261,11 +259,7 @@ def _cluster_daemon(tmp_path, monkeypatch, n_members: int = 3):
         cluster_id=0, cluster_type="semantic", member_files=list(members)
     )
     fake = _FakeGenerate()
-
-    async def _post(self, url, **kwargs):
-        return await fake.post(self, url, **kwargs)
-
-    monkeypatch.setattr(httpx.AsyncClient, "post", _post)
+    monkeypatch.setattr("alfred.daemons.consolidator.complete", fake.complete)
     monkeypatch.setattr("alfred.daemons.consolidator.asyncio.sleep", _no_sleep)
     return daemon, fake, members
 
@@ -357,10 +351,7 @@ def test_placeholder_label_is_replaced_once_the_model_answers(tmp_path, monkeypa
     asyncio.run(daemon.label_tick())
     assert daemon.state.state.clusters["semantic_0"].label == ["note"]
 
-    async def _post(self, url, **kwargs):
-        return await fake.post(self, url, **kwargs)
-
-    monkeypatch.setattr(httpx.AsyncClient, "post", _post)
+    monkeypatch.setattr("alfred.daemons.consolidator.complete", fake.complete)
     asyncio.run(daemon.label_tick())
     assert daemon.state.state.clusters["semantic_0"].label == ["alpha topic"]
 

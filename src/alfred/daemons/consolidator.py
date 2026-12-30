@@ -12,10 +12,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable
 
-import httpx
 import structlog
 
-from alfred.core import llm_meter
 from alfred.core.failures import record_failure
 from alfred.core.local_llm import LocalLLMUnavailable, complete
 from alfred.core.provenance import is_daemon_generated
@@ -499,37 +497,16 @@ class ConsolidatorDaemon(BaseDaemon):
             f"Return only the formatted synthesis — no preamble."
         )
 
-        # Local backend only. The Anthropic leg that used to sit here was removed
-        # with the rest of the cloud chain; the Ollama path below was already the
-        # de-facto backend anyway, since the cloud call had been 400-ing on an
-        # exhausted credit balance and falling through silently.
-        with llm_meter.Call(**self._meter_meta(prompt)) as call:
-            try:
-                async with httpx.AsyncClient(timeout=180.0) as client:
-                    resp = await client.post(
-                        f"{self.cfg.ollama_base_url}/api/generate",
-                        json={"model": self.cfg.ollama_llm_model, "prompt": prompt, "stream": False, "think": False},
-                    )
-                    resp.raise_for_status()
-                    body = resp.json()
-                text = body.get("response", "").strip()
-            except Exception as e:
-                call.fail(type(e).__name__)
-                self.log.warning("consolidator.ollama_synthesis_error", error=str(e))
-                return ""
-            call.ok(**llm_meter.ollama_counts(body))
-            return text
+        # cfg.llm picks the backend (local Ollama, or the Spark with Ollama as
+        # its fallback); complete() meters every attempt itself.
+        def _call() -> str:
+            return complete("", prompt, max_tokens=1536, **self.cfg.llm)
 
-    def _meter_meta(self, prompt: str) -> dict:
-        """Metering fields for a direct /api/generate call made by the calling method."""
-        return {
-            "kind": "generate",
-            "model": self.cfg.ollama_llm_model,
-            "endpoint": f"{self.cfg.ollama_base_url}/api/generate",
-            "caller": llm_meter.caller(2),  # 0 caller(), 1 _meter_meta, 2 the method calling it
-            "prompt_chars": len(prompt),
-            "phash": llm_meter.prompt_hash(self.cfg.ollama_llm_model, prompt),
-        }
+        try:
+            return (await asyncio.to_thread(_call)).strip()
+        except LocalLLMUnavailable as e:
+            self.log.warning("consolidator.ollama_synthesis_error", error=str(e))
+            return ""
 
     async def _generate_wiki_stubs(self, vault_path) -> None:
         """Create wiki stub pages for all person and org records that don't have one yet."""
@@ -582,36 +559,23 @@ class ConsolidatorDaemon(BaseDaemon):
         file_list = "\n".join(lines)
         prompt = _LABEL_PROMPT.format(file_list=file_list)
 
-        # ── Primary: Ollama ───────────────────────────────────────────────────
-        with llm_meter.Call(**self._meter_meta(prompt)) as call:
-            try:
-                async with httpx.AsyncClient(timeout=180.0) as client:
-                    resp = await client.post(
-                        f"{self.cfg.ollama_base_url}/api/generate",
-                        json={
-                            "model": self.cfg.ollama_llm_model,
-                            "prompt": prompt,
-                            "stream": False,
-                            "think": False,
-                        },
-                    )
-                    resp.raise_for_status()
-                    body = resp.json()
-                raw = body.get("response", "").strip()
-                call.ok(**llm_meter.ollama_counts(body))
+        # ── Primary: cfg.llm (Ollama, or the Spark with Ollama fallback) ─────
+        def _label_call() -> str:
+            return complete("", prompt, max_tokens=64, **self.cfg.llm)
 
-                # Parse LABEL: line
-                for line in raw.splitlines():
-                    if line.upper().startswith("LABEL:"):
-                        return line.split(":", 1)[-1].strip()
-                if raw:
-                    return raw[:50].strip()
-            except Exception as e:
-                call.fail(type(e).__name__)
-                self.log.warning(
-                    "consolidator.ollama_error",
-                    error=traceback.format_exc(),
-                )
+        try:
+            raw = (await asyncio.to_thread(_label_call)).strip()
+            # Parse LABEL: line
+            for line in raw.splitlines():
+                if line.upper().startswith("LABEL:"):
+                    return line.split(":", 1)[-1].strip()
+            if raw:
+                return raw[:50].strip()
+        except LocalLLMUnavailable:
+            self.log.warning(
+                "consolidator.ollama_error",
+                error=traceback.format_exc(),
+            )
 
         # ── Fallback 1: local model ───────────────────────────────────────────
         try:
@@ -626,9 +590,8 @@ class ConsolidatorDaemon(BaseDaemon):
                 return complete(
                     "You label clusters of related documents concisely.",
                     fallback_prompt,
-                    base_url=self.cfg.ollama_base_url,
-                    model=self.cfg.ollama_llm_model,
                     max_tokens=20,
+                    **self.cfg.llm,
                 ).strip()
 
             label = await asyncio.to_thread(_call)

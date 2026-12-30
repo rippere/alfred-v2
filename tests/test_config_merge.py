@@ -18,8 +18,12 @@ import pytest
 from alfred.config import AlfredConfig, _deep_merge
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-# The local LLM every vault runs on (config-base.yaml and the config.py default).
+# The config.py dataclass default (backstop when no file sets ollama.llm_model).
 QWEN_MODEL = "orcarouter/Qwen3.8-27B-Uncensored:q5_K_M"
+# The local LLM every vault but employment runs on (config-base.yaml, TITAN).
+FLEET_MODEL = "muse-glimmer:30b-q4km"
+# Employment's own model on the RTX 5070's Ollama (config-employment.yaml).
+EMPLOYMENT_MODEL = "gemma4:e4b"
 
 BASE = """\
 ollama:
@@ -110,7 +114,8 @@ BASE_IGNORE_DIRS = ["inbox", "wiki", "_archived", "_templates", "_bases", ".obsi
 EXPECTED: dict[str, dict[str, object]] = {
     "config.yaml": {
         "vault_path": Path("/mnt/external/obsidian-vault"),
-        "ignore_dirs": BASE_IGNORE_DIRS,           # from base
+        # Wholesale replacement since #35: the base list minus "wiki" (wiki/ is indexed)
+        "ignore_dirs": [d for d in BASE_IGNORE_DIRS if d != "wiki"],
         "api_max_calls_per_day": 500,              # from base
         "api_warn_at_calls": 400,
         "janitor_sweep_interval_s": 14400,         # from base
@@ -180,7 +185,9 @@ EXPECTED_DATA_DIR = {
 
 
 @pytest.mark.parametrize("config_name", sorted(EXPECTED))
-def test_real_config_loads_with_expected_effective_values(config_name):
+def test_real_config_loads_with_expected_effective_values(config_name, monkeypatch):
+    # The Spark vaults take their URL from SPARK_BASE_URL; the repo never names the host.
+    monkeypatch.setenv("SPARK_BASE_URL", "https://spark.test.ts.net:8000/v1")
     src = REPO_ROOT / config_name
     assert src.exists(), f"{config_name} missing from repo root"
 
@@ -196,16 +203,28 @@ def test_real_config_loads_with_expected_effective_values(config_name):
 
     # Fleet-wide invariants every vault must inherit (base or dataclass default)
     assert cfg.vector_store == "lancedb"
-    assert cfg.distiller_mode == "scheduled"          # from config-base.yaml
+    # from config-base.yaml, except the main vault: Ben set it on_demand 2026-12-15 until the
+    # distiller's output goes through a review queue (see config.yaml)
+    expected_mode = "on_demand" if config_name == "config.yaml" else "scheduled"
+    assert cfg.distiller_mode == expected_mode
+    assert cfg.distiller_max_files_per_sweep == 200
     assert cfg.janitor_dedup_enabled is False         # gated until dry-run tested
-    assert cfg.ollama_llm_model == QWEN_MODEL
+    if config_name == "config-employment.yaml":
+        assert cfg.ollama_llm_model == EMPLOYMENT_MODEL
+        assert cfg.ollama_llm_system_prefix == ""
+        assert cfg.ollama_llm_extra_tokens == 0
+    else:
+        assert cfg.ollama_llm_model == FLEET_MODEL
+        assert cfg.ollama_llm_system_prefix == "Reasoning strength: 8."
+        assert cfg.ollama_llm_extra_tokens == 512
     assert cfg.ollama_embed_model == "nomic-embed-text"
     # Every vault — main and employment included — must stay on the loopback
     # Ollama. Their data never goes to the Spark or any cloud endpoint. The
     # employment vault pins the loopback IP literal explicitly (not inherited),
     # which is what the meta server's local_only check requires.
     if config_name == "config-employment.yaml":
-        assert cfg.ollama_base_url == "http://127.0.0.1:11434"
+        # The RTX 5070's own Ollama, still loopback.
+        assert cfg.ollama_base_url == "http://127.0.0.1:11435"
     else:
         assert cfg.ollama_base_url == "http://localhost:11434"
     # No cloud model fields: synthesis and every daemon call use ollama_llm_model.

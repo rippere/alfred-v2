@@ -153,7 +153,14 @@ class SurveyorDaemon(BaseDaemon):
     def _get_embedder(self):
         if self._embedder is None:
             from alfred.embed.ollama import OllamaEmbedder
-            self._embedder = OllamaEmbedder(self.cfg.ollama_base_url, self.cfg.ollama_embed_model)
+            # embed_base_url re-checks a local-only vault's loopback pin;
+            # local_only also asks Ollama, before each send, that the embed
+            # model runs here. Embeddings never follow llm: to the Spark.
+            self._embedder = OllamaEmbedder(
+                self.cfg.embed_base_url,
+                self.cfg.ollama_embed_model,
+                local_only=getattr(self.cfg, "local_only", False),
+            )
         return self._embedder
 
     def _get_bm25(self):

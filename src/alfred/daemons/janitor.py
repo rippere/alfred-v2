@@ -455,8 +455,7 @@ class JanitorDaemon(BaseDaemon):
             return complete(
                 "You are a careful editor enriching a knowledge-vault record.",
                 prompt,
-                base_url=self.cfg.ollama_base_url,
-                model=self.cfg.ollama_llm_model,
+                **self.cfg.llm,
                 max_tokens=512,
             )
 

@@ -275,8 +275,7 @@ class CuratorDaemon(BaseDaemon):
             return complete_json(
                 system_text,
                 user_text,
-                base_url=self.cfg.ollama_base_url,
-                model=self.cfg.ollama_llm_model,
+                **self.cfg.llm,
                 max_tokens=256,
             )
 

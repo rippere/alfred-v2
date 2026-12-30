@@ -211,7 +211,7 @@ def run_enrich(
 
         brief_obj = synthesize_entity_brief(
             engine, match, top_k=top_k,
-            base_url=cfg.ollama_base_url, model=cfg.ollama_llm_model,
+            base_url=cfg.ollama_base_url, model=cfg.ollama_llm_model, llm=getattr(cfg, "llm", None),
         )
         if brief_obj is None:
             log.info(

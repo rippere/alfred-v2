@@ -325,6 +325,7 @@ class QueryEngine:
                     context=context,
                     ollama_base_url=self.cfg.ollama_base_url,
                     ollama_model=self.cfg.ollama_llm_model,
+                    llm=self.cfg.llm,
                 )
             except _synthesis_unavailable_type() as e:
                 t["synth"] = time.perf_counter() - t0
@@ -489,6 +490,7 @@ class QueryEngine:
                 context=context,
                 ollama_base_url=self.cfg.ollama_base_url,
                 ollama_model=self.cfg.ollama_llm_model,
+                llm=self.cfg.llm,
             )
             t["synth"] = time.perf_counter() - t0
 
