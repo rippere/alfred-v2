@@ -55,6 +55,7 @@ _CONSUMED_KEYS: frozenset[tuple[str, ...]] = frozenset({
     ("data_dir",),
     ("ollama", "base_url"),
     ("ollama", "embed_model"),
+    ("ollama", "embed_task_prefixes"),
     ("ollama", "llm_model"),
     ("ollama", "llm_system_prefix"),
     ("ollama", "llm_extra_tokens"),
@@ -68,6 +69,7 @@ _CONSUMED_KEYS: frozenset[tuple[str, ...]] = frozenset({
     ("surveyor", "hdbscan_min_samples"),
     ("surveyor", "embed_dims"),
     ("surveyor", "recluster_timeout_s"),
+    ("surveyor", "index_archived_sessions"),
     ("vector_store",),           # plain-string form
     ("vector_store", "backend"),  # mapping form
     ("query", "top_k"),
@@ -279,6 +281,10 @@ class AlfredConfig:
     # Ollama
     ollama_base_url: str = "http://localhost:11434"
     ollama_embed_model: str = "nomic-embed-text"
+    # nomic-embed-text is trained on "search_document: " / "search_query: "
+    # task prefixes. Both sides must agree with the stored vectors, so turning
+    # this on needs every existing vector re-embedded, not just new notes.
+    embed_task_prefixes: bool = False
     ollama_llm_model: str = "orcarouter/Qwen3.8-27B-Uncensored:q5_K_M"
     # For an Ollama model that always reasons and ignores think:false (Muse
     # Glimmer): a line put before every system prompt sent to it (e.g. its
@@ -371,6 +377,11 @@ class AlfredConfig:
     # Surveyor
     hdbscan_min_cluster_size: int = 2
     hdbscan_min_samples: int = 1
+    # Index _archived/session/ even though ignore_dirs skips _archived. The
+    # janitor moves absorbed sessions there after 90 days, and the summary that
+    # absorbed them is LLM output, so it is not indexed either: without this the
+    # session leaves search entirely. Searchable only, never clustered.
+    index_archived_sessions: bool = False
     # Wall-clock ceiling for the HDBSCAN subprocess in one recluster. Measured
     # ~150 s at 21k files (O(n^2) Prim's MST); 15 min leaves room for ~3x the
     # vault before a healthy run would trip it. On expiry the child is killed
@@ -596,6 +607,7 @@ class AlfredConfig:
         if ol := raw.get("ollama"):
             cfg.ollama_base_url = ol.get("base_url", cfg.ollama_base_url)
             cfg.ollama_embed_model = ol.get("embed_model", cfg.ollama_embed_model)
+            cfg.embed_task_prefixes = bool(ol.get("embed_task_prefixes", cfg.embed_task_prefixes))
             cfg.ollama_llm_model = ol.get("llm_model", cfg.ollama_llm_model)
             cfg.ollama_llm_system_prefix = str(ol.get("llm_system_prefix", cfg.ollama_llm_system_prefix) or "")
             extra = ol.get("llm_extra_tokens", cfg.ollama_llm_extra_tokens)
@@ -652,6 +664,7 @@ class AlfredConfig:
             cfg.hdbscan_min_samples = s.get("hdbscan_min_samples", cfg.hdbscan_min_samples)
             cfg.embed_dims = s.get("embed_dims", cfg.embed_dims)
             cfg.recluster_timeout_s = float(s.get("recluster_timeout_s", cfg.recluster_timeout_s))
+            cfg.index_archived_sessions = bool(s.get("index_archived_sessions", cfg.index_archived_sessions))
 
         # Vector store backend
         if vs := raw.get("vector_store"):

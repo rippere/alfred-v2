@@ -155,6 +155,10 @@ def cluster_labels_isolated(
         proc.join()
 
 
+# Where the janitor moves absorbed sessions (JanitorDaemon._archive_sessions).
+ARCHIVED_SESSIONS = "_archived/session/"
+
+
 class SurveyorDaemon(BaseDaemon):
     name = "surveyor"
 
@@ -233,15 +237,17 @@ class SurveyorDaemon(BaseDaemon):
         """Scan vault for new/changed/deleted files."""
         vault_path = self.cfg.vault_path
         ignore = set(self.cfg.ignore_dirs)
+        archived_ok = getattr(self.cfg, "index_archived_sessions", False)
         current: dict[str, str] = {}
 
         for md_file in vault_path.rglob("*.md"):
             rel = md_file.relative_to(vault_path)
-            if any(part in ignore for part in rel.parts):
+            rel_str = str(rel).replace("\\", "/")
+            archived_session = archived_ok and rel_str.startswith(ARCHIVED_SESSIONS)
+            if not archived_session and any(part in ignore for part in rel.parts):
                 continue
             if is_sync_conflict(md_file):
                 continue
-            rel_str = str(rel).replace("\\", "/")
             try:
                 raw = md_file.read_bytes()
                 # Skip LLM-generated files — they must not feed back into the index
@@ -317,6 +323,7 @@ class SurveyorDaemon(BaseDaemon):
 
             chunk_ids: list[str] = []
             rows: list[dict] = []
+            prefix = "search_document: " if getattr(self.cfg, "embed_task_prefixes", False) else ""
             # Catch-all notes stay out of the keyword index (text NULL): a note
             # this long matches almost any term. Same rule as fts-backfill.
             keyword_indexed = len(chunks) <= getattr(self.cfg, "keyword_index_max_chunks", 500)
@@ -324,7 +331,7 @@ class SurveyorDaemon(BaseDaemon):
                 for chunk_id, text in chunks:
                     # Sanitize chunk_id to avoid Milvus apostrophe bug
                     safe_id = chunk_id.replace("'", "’")
-                    dense = await embedder.embed(text)
+                    dense = await embedder.embed(prefix + text)
                     if dense is None:
                         continue
                     sparse = bm25.encode(text) if bm25.is_fitted else {}
@@ -460,6 +467,11 @@ class SurveyorDaemon(BaseDaemon):
 
         def _compute() -> tuple[dict[int, list[str]], list[tuple[str, int]]] | None:
             paths, vectors = store.file_vectors()
+            # Archived sessions are searchable but already summarized; in a
+            # cluster they would trigger new summaries of old material.
+            keep = [i for i, p in enumerate(paths) if not p.startswith(ARCHIVED_SESSIONS)]
+            if len(keep) != len(paths):
+                paths, vectors = [paths[i] for i in keep], vectors[keep]
             if len(paths) < min_cluster_size:
                 return None
 

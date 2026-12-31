@@ -243,7 +243,8 @@ class QueryEngine:
         # ── Step 1: Embed query ────────────────────────────────────────────────
         t0 = time.perf_counter()
         try:
-            dense_vec = self._get_embedder().embed(text)
+            prefix = "search_query: " if getattr(self.cfg, "embed_task_prefixes", False) else ""
+            dense_vec = self._get_embedder().embed(prefix + text)
         except Exception as e:
             raise QueryStageError("embed", e) from e
         t["embed"] = time.perf_counter() - t0

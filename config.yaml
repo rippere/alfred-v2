@@ -15,6 +15,11 @@ vault:
 
 data_dir: ./data
 
+# nomic-embed-text task prefixes. The stored vectors must match: ship this
+# together with the re-embedded table, and turn both back together.
+ollama:
+  embed_task_prefixes: true
+
 # Completions stay on the local Ollama (as config-base.yaml also says). To
 # move this vault to the Spark, change api to openai and leave base_url/model
 # blank (SPARK_BASE_URL / SPARK_MODEL). Twin/Employment-provenance text then
@@ -31,6 +36,7 @@ surveyor:
   hdbscan_min_cluster_size: 2
   hdbscan_min_samples: 1
   embed_dims: 768
+  index_archived_sessions: true   # keep sessions findable after the 90-day archive
 
 # 2026-12-15 (Ben): learning stays OFF until its output goes to a review queue first: the backlog since
 # 2026-08 must be reviewed, not written straight into topic pages. Flip back to "scheduled" only then.
