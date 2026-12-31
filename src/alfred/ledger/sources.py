@@ -19,9 +19,8 @@ Source-semantics notes (verified against live data 2026-06-05):
   So both ``sessions`` and ``records.<vault>`` are computed by scanning record
   frontmatter ``created`` dates — identical logic for live and historical days.
 
-* Git: commits are counted across ALL local branches in the repo's LOCAL
-  timezone, deduped by sha (``git log --all`` already dedupes by sha within one
-  invocation). Missing / non-git dirs are skipped.
+* Git: repos are discovered (config.GIT_ROOTS). Commits by the owner or his agents
+  count once per sha across all repos and branches, on their LOCAL day.
 
 * PM briefs: tolerant regexes over the markdown body; a value that isn't found
   is omitted (not zero-filled) so it can be skipped downstream.
@@ -130,40 +129,64 @@ def session_counts_by_day() -> tuple[Counter, Counter]:
 
 # ── git commits ──────────────────────────────────────────────────────────────
 
-def git_commit_counts(repo: Path) -> Counter:
-    """Commits per LOCAL day across all branches for one repo (deduped by sha).
-
-    `git log --all` walks every ref once and emits each commit a single time, so
-    shas are already deduped. Returns {YYYY-MM-DD: count}; empty Counter for a
-    missing or non-git directory.
-    """
-    counts: Counter = Counter()
-    if not (repo / ".git").exists():
-        return counts
+def _git_log(repo: Path) -> Optional[list[tuple[str, str, str]]]:
+    """[(sha, author email, local day)] over every ref but the stash; None if git fails."""
     try:
         out = subprocess.run(
-            ["git", "-C", str(repo), "log", "--all",
-             "--pretty=format:%ad", "--date=format-local:%Y-%m-%d"],
-            capture_output=True, text=True, timeout=60,
+            ["git", "-C", str(repo), "log", "--exclude=refs/stash", "--all",
+             "--pretty=format:%H%x09%ae%x09%ad", "--date=format-local:%Y-%m-%d"],
+            capture_output=True, text=True, errors="replace", timeout=60,
         )
-    except (subprocess.SubprocessError, OSError):
-        return counts
-    if out.returncode != 0:
-        return counts
-    for line in out.stdout.splitlines():
-        line = line.strip()
-        if line:
-            counts[line] += 1
-    return counts
+        if out.returncode != 0:
+            raise OSError(out.stderr.strip()[:200])
+    except (subprocess.SubprocessError, OSError) as e:
+        record_failure("ledger.git_log_failed", error=e, repo=repo.name)
+        return None
+    return [tuple(line.split("\t")) for line in out.stdout.splitlines() if line.count("\t") == 2]
+
+
+def _candidate_repos():
+    """Configured repos, then each root's direct children. A linked worktree has a
+    .git FILE and shares its main clone's commits, so only a .git directory counts."""
+    yield from C.GIT_REPOS
+    for root in C.GIT_ROOTS:
+        if root.is_dir():
+            yield from sorted(d for d in root.iterdir()
+                              if d.is_dir() and not d.name.startswith((".", "_")))
+
+
+def owned_repo_logs() -> dict[str, tuple[Path, list[tuple[str, str, str]]]]:
+    """{name: (path, log)} for every clone holding at least one commit by the owner."""
+    result: dict[str, tuple[Path, list[tuple[str, str, str]]]] = {}
+    for repo in _candidate_repos():
+        if repo.name in C.GIT_SKIP or repo.name in result or not (repo / ".git").is_dir():
+            continue
+        log = _git_log(repo)
+        if log and any(C.GIT_OWNER_RE.search(email) for _, email, _ in log):
+            result[repo.name] = (repo, log)
+    return result
 
 
 def all_git_counts() -> dict[str, Counter]:
-    """{repo_name: Counter{day: commits}} for every configured repo that exists."""
+    """{repo_name: Counter{day: commits}}, each sha counted once across all repos.
+
+    Raises when no repo is found: that is an unmounted disk or a moved folder, and
+    storing "0 commits" for it would look like a quiet day.
+    """
+    logs = owned_repo_logs()
+    if not logs:
+        raise RuntimeError("ledger: no git repos found under the configured roots")
     result: dict[str, Counter] = {}
-    for name, path in C.GIT_REPOS.items():
-        c = git_commit_counts(path)
-        if c:  # only include repos that produced commits (skips missing/non-git)
-            result[name] = c
+    seen: set[str] = set()
+    for name, (_, log) in logs.items():
+        counts: Counter = Counter()
+        for sha, email, day in log:
+            if sha in seen or not (C.GIT_OWNER_RE.search(email) or C.GIT_AGENT_RE.search(email)):
+                continue
+            seen.add(sha)
+            counts[day] += 1
+        if counts:
+            result[name] = counts
     return result
 
 
@@ -179,8 +202,8 @@ _TRIBE_DATE_RE = re.compile(r"tribe-pm-(\d{4}-\d{2}-\d{2})", re.IGNORECASE)
 _STATUS_MAP = {"GREEN": 1.0, "YELLOW": 0.5, "DEGRADED": 0.5, "RED": 0.0}
 _STATUS_RE = re.compile(r"\*\*Status:\*\*\s*([A-Za-z]+)")
 
-# CRM users: e.g. "users: 3 real" / "2 real (excluding ...)".
-_CRM_USERS_RE = re.compile(r"users?:\s*(\d+)\s*real", re.IGNORECASE)
+# CRM users: "users: 3 real" or "11 real users".
+_CRM_USERS_RE = re.compile(r"users?:\s*(\d+)\s*real|(\d+)\s+real\s+users?\b", re.IGNORECASE)
 
 # Tribe corpus line: "Corpus: 24 videos, avg score 63.8".
 _TRIBE_CORPUS_RE = re.compile(
@@ -262,7 +285,7 @@ def crm_briefs_by_day() -> dict[str, dict]:
         rec: dict = {}
         m = _CRM_USERS_RE.search(text)
         if m:
-            rec["crm_users"] = float(m.group(1))
+            rec["crm_users"] = float(m.group(1) or m.group(2))
         status = _status_token(text)
         if status is None:
             status = _crm_status_heuristic(text)
