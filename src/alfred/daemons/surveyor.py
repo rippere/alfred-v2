@@ -323,6 +323,7 @@ class SurveyorDaemon(BaseDaemon):
 
             chunk_ids: list[str] = []
             rows: list[dict] = []
+            prefix = "search_document: " if getattr(self.cfg, "embed_task_prefixes", False) else ""
             # Catch-all notes stay out of the keyword index (text NULL): a note
             # this long matches almost any term. Same rule as fts-backfill.
             keyword_indexed = len(chunks) <= getattr(self.cfg, "keyword_index_max_chunks", 500)
@@ -330,7 +331,7 @@ class SurveyorDaemon(BaseDaemon):
                 for chunk_id, text in chunks:
                     # Sanitize chunk_id to avoid Milvus apostrophe bug
                     safe_id = chunk_id.replace("'", "’")
-                    dense = await embedder.embed(text)
+                    dense = await embedder.embed(prefix + text)
                     if dense is None:
                         continue
                     sparse = bm25.encode(text) if bm25.is_fitted else {}
