@@ -163,9 +163,12 @@ class QueryEngine:
         if self._embedder is None:
             with self._init_lock:
                 if self._embedder is None:
+                    base = self.cfg.ollama_base_url
+                    first = getattr(self.cfg, "query_embed_base_url", "") or base
                     self._embedder = _SyncEmbedder(
-                        url=f"{self.cfg.ollama_base_url}/api/embeddings",
+                        url=f"{first}/api/embeddings",
                         model=self.cfg.ollama_embed_model,
+                        fallback_url=f"{base}/api/embeddings" if first != base else None,
                     )
         return self._embedder
 
@@ -681,20 +684,32 @@ class QueryEngine:
 
 class _SyncEmbedder:
     """Synchronous Ollama embed wrapper for use in the query CLI."""
-    def __init__(self, url: str, model: str) -> None:
+    def __init__(self, url: str, model: str, fallback_url: str | None = None) -> None:
         self.url = url
         self.model = model
+        self.fallback_url = fallback_url
 
     def embed(self, text: str) -> list[float]:
+        import httpx
+
+        if self.fallback_url is None:
+            return self._embed(self.url, text, timeout=30.0)
+        try:
+            return self._embed(self.url, text, timeout=10.0)
+        except httpx.HTTPError as e:
+            log.warning("query.embed_fallback", url=self.url, error=str(e) or type(e).__name__)
+            return self._embed(self.fallback_url, text, timeout=30.0)
+
+    def _embed(self, url: str, text: str, timeout: float) -> list[float]:
         import httpx
 
         from alfred.core import llm_meter
 
         with llm_meter.Call(
-            kind="embed", model=self.model, endpoint=self.url,
-            caller=llm_meter.caller(2), prompt_chars=len(text),
+            kind="embed", model=self.model, endpoint=url,
+            caller=llm_meter.caller(3), prompt_chars=len(text),
         ) as call:
-            resp = httpx.post(self.url, json={"model": self.model, "prompt": text}, timeout=30.0)
+            resp = httpx.post(url, json={"model": self.model, "prompt": text}, timeout=timeout)
             resp.raise_for_status()
             vec = resp.json()["embedding"]
             call.ok()

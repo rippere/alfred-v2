@@ -56,6 +56,7 @@ _CONSUMED_KEYS: frozenset[tuple[str, ...]] = frozenset({
     ("ollama", "base_url"),
     ("ollama", "embed_model"),
     ("ollama", "embed_task_prefixes"),
+    ("ollama", "query_embed_base_url"),
     ("ollama", "llm_model"),
     ("ollama", "llm_system_prefix"),
     ("ollama", "llm_extra_tokens"),
@@ -285,6 +286,11 @@ class AlfredConfig:
     # task prefixes. Both sides must agree with the stored vectors, so turning
     # this on needs every existing vector re-embedded, not just new notes.
     embed_task_prefixes: bool = False
+    # Ollama that embeds *queries*; blank means ollama_base_url. On a shared
+    # GPU, loading a large chat model evicts the embed model and a search then
+    # waits behind generation (seen: over 4 min). Must serve the same embed
+    # model. ollama_base_url stays the fallback if it does not answer.
+    query_embed_base_url: str = ""
     ollama_llm_model: str = "orcarouter/Qwen3.8-27B-Uncensored:q5_K_M"
     # For an Ollama model that always reasons and ignores think:false (Muse
     # Glimmer): a line put before every system prompt sent to it (e.g. its
@@ -498,6 +504,8 @@ class AlfredConfig:
             llm_label, llm_model = "ollama.llm_model (Spark fallback)", self.ollama_llm_model
         if not is_local_ollama_url(self.ollama_base_url):
             problems.append(f"ollama.base_url {self.ollama_base_url!r} is not loopback Ollama")
+        if self.query_embed_base_url and not is_local_ollama_url(self.query_embed_base_url):
+            problems.append(f"ollama.query_embed_base_url {self.query_embed_base_url!r} is not loopback Ollama")
         # A loopback URL is not enough: the local Ollama forwards a cloud
         # model's prompts to ollama.com.
         for label, model in (
@@ -608,6 +616,7 @@ class AlfredConfig:
             cfg.ollama_base_url = ol.get("base_url", cfg.ollama_base_url)
             cfg.ollama_embed_model = ol.get("embed_model", cfg.ollama_embed_model)
             cfg.embed_task_prefixes = bool(ol.get("embed_task_prefixes", cfg.embed_task_prefixes))
+            cfg.query_embed_base_url = str(ol.get("query_embed_base_url", cfg.query_embed_base_url) or "").rstrip("/")
             cfg.ollama_llm_model = ol.get("llm_model", cfg.ollama_llm_model)
             cfg.ollama_llm_system_prefix = str(ol.get("llm_system_prefix", cfg.ollama_llm_system_prefix) or "")
             extra = ol.get("llm_extra_tokens", cfg.ollama_llm_extra_tokens)
