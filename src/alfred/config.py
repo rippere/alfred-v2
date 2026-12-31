@@ -55,6 +55,7 @@ _CONSUMED_KEYS: frozenset[tuple[str, ...]] = frozenset({
     ("data_dir",),
     ("ollama", "base_url"),
     ("ollama", "embed_model"),
+    ("ollama", "embed_task_prefixes"),
     ("ollama", "llm_model"),
     ("ollama", "llm_system_prefix"),
     ("ollama", "llm_extra_tokens"),
@@ -279,6 +280,10 @@ class AlfredConfig:
     # Ollama
     ollama_base_url: str = "http://localhost:11434"
     ollama_embed_model: str = "nomic-embed-text"
+    # nomic-embed-text is trained on "search_document: " / "search_query: "
+    # task prefixes. Both sides must agree with the stored vectors, so turning
+    # this on needs every existing vector re-embedded, not just new notes.
+    embed_task_prefixes: bool = False
     ollama_llm_model: str = "orcarouter/Qwen3.8-27B-Uncensored:q5_K_M"
     # For an Ollama model that always reasons and ignores think:false (Muse
     # Glimmer): a line put before every system prompt sent to it (e.g. its
@@ -596,6 +601,7 @@ class AlfredConfig:
         if ol := raw.get("ollama"):
             cfg.ollama_base_url = ol.get("base_url", cfg.ollama_base_url)
             cfg.ollama_embed_model = ol.get("embed_model", cfg.ollama_embed_model)
+            cfg.embed_task_prefixes = bool(ol.get("embed_task_prefixes", cfg.embed_task_prefixes))
             cfg.ollama_llm_model = ol.get("llm_model", cfg.ollama_llm_model)
             cfg.ollama_llm_system_prefix = str(ol.get("llm_system_prefix", cfg.ollama_llm_system_prefix) or "")
             extra = ol.get("llm_extra_tokens", cfg.ollama_llm_extra_tokens)
