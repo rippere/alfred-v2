@@ -10,6 +10,8 @@ from rich.console import Console
 from rich.table import Table
 from rich import box
 
+from alfred.core.health import Level, collect_health
+
 app = typer.Typer(name="alfred", help="Personal agentic knowledge infrastructure.", add_completion=False)
 console = Console()
 
@@ -55,7 +57,6 @@ def status(
     cfg_table.add_row("data", str(cfg.data_dir))
     cfg_table.add_row("embed model", cfg.ollama_embed_model)
     cfg_table.add_row("llm model", cfg.ollama_llm_model)
-    cfg_table.add_row("milvus", cfg.milvus_uri)
     console.print("[bold]Config[/bold]")
     console.print(cfg_table)
 
@@ -122,16 +123,42 @@ def status(
     # Vault check
     vault_ok = cfg.vault_path.exists()
     state_ok = cfg.state_path.exists()
-    milvus_ok = Path(cfg.milvus_uri).exists()
 
     checks = Table(box=box.SIMPLE, show_header=False, padding=(0, 2))
     checks.add_column(style="dim")
     checks.add_column()
     checks.add_row("vault path", "[green]ok[/green]" if vault_ok else "[red]missing[/red]")
     checks.add_row("state.json", "[green]ok[/green]" if state_ok else "[yellow]not yet created[/yellow]")
-    checks.add_row("milvus.db", "[green]ok[/green]" if milvus_ok else "[yellow]not yet created[/yellow]")
     console.print("[bold]Checks[/bold]")
     console.print(checks)
+
+    # Pipeline health
+    from datetime import datetime, timezone
+
+    health = collect_health(cfg, datetime.now(timezone.utc))
+    _level_colors = {
+        Level.GREEN: "green",
+        Level.YELLOW: "yellow",
+        Level.RED: "red",
+        Level.UNKNOWN: "dim",
+    }
+    health_table = Table(box=box.SIMPLE, show_header=False, padding=(0, 2))
+    health_table.add_column(style="dim")
+    health_table.add_column(justify="right")
+    health_table.add_column()
+    any_red = False
+    for name, chk in health.items():
+        level = chk["level"]
+        if level == Level.RED:
+            any_red = True
+        value = chk["value"]
+        value_str = "n/a" if value is None else f"{value:,}"
+        color = _level_colors.get(level, "white")
+        health_table.add_row(name, value_str, f"[{color}]{level.value}[/]")
+    console.print("[bold]Health[/bold]")
+    console.print(health_table)
+    if any_red:
+        raise typer.Exit(1)
 
 
 @app.command("llm-usage")
