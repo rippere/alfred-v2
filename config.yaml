@@ -15,6 +15,11 @@ vault:
 
 data_dir: ./data
 
+# nomic-embed-text task prefixes. The stored vectors must match: ship this
+# together with the re-embedded table, and turn both back together.
+ollama:
+  embed_task_prefixes: true
+
 # Completions stay on the local Ollama (as config-base.yaml also says). To
 # move this vault to the Spark, change api to openai and leave base_url/model
 # blank (SPARK_BASE_URL / SPARK_MODEL). Twin/Employment-provenance text then
