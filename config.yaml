@@ -19,6 +19,8 @@ data_dir: ./data
 # together with the re-embedded table, and turn both back together.
 ollama:
   embed_task_prefixes: true
+  # Searches embed on the second local Ollama, so they never wait behind summaries.
+  query_embed_base_url: http://127.0.0.1:11435
 
 # Completions stay on the local Ollama (as config-base.yaml also says). To
 # move this vault to the Spark, change api to openai and leave base_url/model
