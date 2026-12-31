@@ -68,6 +68,7 @@ _CONSUMED_KEYS: frozenset[tuple[str, ...]] = frozenset({
     ("surveyor", "hdbscan_min_samples"),
     ("surveyor", "embed_dims"),
     ("surveyor", "recluster_timeout_s"),
+    ("surveyor", "index_archived_sessions"),
     ("vector_store",),           # plain-string form
     ("vector_store", "backend"),  # mapping form
     ("query", "top_k"),
@@ -371,6 +372,11 @@ class AlfredConfig:
     # Surveyor
     hdbscan_min_cluster_size: int = 2
     hdbscan_min_samples: int = 1
+    # Index _archived/session/ even though ignore_dirs skips _archived. The
+    # janitor moves absorbed sessions there after 90 days, and the summary that
+    # absorbed them is LLM output, so it is not indexed either: without this the
+    # session leaves search entirely. Searchable only, never clustered.
+    index_archived_sessions: bool = False
     # Wall-clock ceiling for the HDBSCAN subprocess in one recluster. Measured
     # ~150 s at 21k files (O(n^2) Prim's MST); 15 min leaves room for ~3x the
     # vault before a healthy run would trip it. On expiry the child is killed
@@ -652,6 +658,7 @@ class AlfredConfig:
             cfg.hdbscan_min_samples = s.get("hdbscan_min_samples", cfg.hdbscan_min_samples)
             cfg.embed_dims = s.get("embed_dims", cfg.embed_dims)
             cfg.recluster_timeout_s = float(s.get("recluster_timeout_s", cfg.recluster_timeout_s))
+            cfg.index_archived_sessions = bool(s.get("index_archived_sessions", cfg.index_archived_sessions))
 
         # Vector store backend
         if vs := raw.get("vector_store"):
