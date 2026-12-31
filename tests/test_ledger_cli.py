@@ -110,3 +110,19 @@ def test_backfill_reports_and_continues_across_range(monkeypatch):
     )
     assert calls == ["2026-01-01", "2026-01-02", "2026-01-03"]
     assert result.exit_code != 0
+
+
+def test_daily_collect_also_refreshes_the_previous_week(monkeypatch):
+    pushed = []
+    monkeypatch.setattr(ledger_push, "push_snapshot", lambda d, rows, **kw: (pushed.append(d), ("ok", ""))[1])
+    assert runner.invoke(ledger_cli.ledger_app, ["collect", "--push"]).exit_code == 0
+    assert len(set(pushed)) == 1 + ledger_cli.TRAILING_DAYS
+
+
+def test_a_failed_push_for_an_earlier_day_fails_the_run(monkeypatch):
+    calls = []
+    def push(d, rows, **kw):
+        calls.append(d)
+        return ("error", "x") if len(calls) == 1 else ("ok", "")
+    monkeypatch.setattr(ledger_push, "push_snapshot", push)
+    assert runner.invoke(ledger_cli.ledger_app, ["collect", "--push"]).exit_code != 0
