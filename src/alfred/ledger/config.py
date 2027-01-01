@@ -11,6 +11,7 @@ Remote credentials are NOT stored here. They are read at runtime from
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 # ── Repo / data locations ────────────────────────────────────────────────────
@@ -80,18 +81,26 @@ INBOX_PROCESSED_DIR: Path = INBOX_DIR / "processed"
 BRIEF_DIRS: list[Path] = [INBOX_DIR, INBOX_PROCESSED_DIR]
 
 # ── Git repos (commits/day, local dates, all branches deduped) ───────────────
-GIT_REPOS: dict[str, Path] = {
-    "alfred-v2": Path("/home/rippere/alfred-v2"),
-    "tribe-social": Path("/mnt/external/Projects/tribe-social"),
-    "tribe-social-lab": Path("/mnt/external/Projects/tribe-social-lab"),
-    "crm-agentic": Path("/mnt/external/Projects/crm-agentic"),
-    "sector-flow-analyzer": Path("/mnt/external/Projects/sector-flow-analyzer"),
-    "resume-pipeline": Path("/mnt/external/Projects/resume-pipeline"),
-    "digital-twin": Path("/mnt/external/digital-twin"),
-    "canvas-autopilot": Path("/mnt/external/Projects/canvas-autopilot"),
-    "portfolio-narrative": Path("/mnt/external/Projects/portfolio-narrative"),
-    "executive-mind-matrix": Path("/mnt/external/executive-mind-matrix"),
-}
+# Repos are DISCOVERED, not listed: a fixed list went stale and the ledger read
+# "0 commits" on days with dozens (2026-12-30). Every direct child of a root
+# that is a real clone counts. Order matters: a commit held by two clones is
+# credited to the first one found.
+GIT_REPOS: tuple[Path, ...] = (
+    Path("/home/rippere/alfred-v2"),
+    Path("/home/rippere/claude-config"),
+)
+GIT_ROOTS: tuple[Path, ...] = (
+    Path("/mnt/external/Projects"),
+    Path("/mnt/external/Projects/inference"),
+    Path("/mnt/external/Employment/Betson/_canonical"),
+    Path("/mnt/external/Employment/Betson"),
+    Path("/mnt/external/Employment/Riphere"),
+)
+# Copies with rewritten history: same work, different shas, so sha dedupe misses them.
+GIT_SKIP: set[str] = {"foreman-public"}
+# Whose commits count: Ben's addresses, and agents committing on his behalf.
+GIT_OWNER_RE: re.Pattern[str] = re.compile(r"rippere|@riphere\.com$", re.IGNORECASE)
+GIT_AGENT_RE: re.Pattern[str] = re.compile(r"^noreply@anthropic\.com$", re.IGNORECASE)
 
 # ── Remote push (NovaCRM / Supabase) ─────────────────────────────────────────
 ENV_DIR: Path = Path.home() / ".config" / "alfred-ledger"

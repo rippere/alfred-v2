@@ -20,6 +20,8 @@ ledger_app = typer.Typer(
 )
 console = Console()
 
+TRAILING_DAYS = 7
+
 
 def _parse_date(s: Optional[str]) -> str:
     """Validate/normalise a YYYY-MM-DD string; default to today (local)."""
@@ -52,7 +54,11 @@ def collect(
     date: Optional[str] = typer.Option(None, "--date", help="YYYY-MM-DD (default: today, local)"),
     push: bool = typer.Option(False, "--push", help="Push the snapshot to NovaCRM (dry-run if no creds)"),
 ):
-    """Compute and store today's (or --date's) KPI snapshot."""
+    """Compute and store today's (or --date's) KPI snapshot.
+
+    Without --date the previous TRAILING_DAYS are recomputed too: a day is
+    snapshotted at 23:45, so later commits and late session notes missed it.
+    """
     from alfred.ledger import db as L_db
     from alfred.ledger import push as L_push
     from alfred.ledger.collect import LedgerComputer
@@ -62,6 +68,19 @@ def collect(
     rows = computer.snapshot(target)
 
     conn = L_db.connect()
+    failed_days = []
+    if date is None:
+        for back in range(TRAILING_DAYS, 0, -1):
+            day = (datetime.strptime(target, "%Y-%m-%d") - timedelta(days=back)).strftime("%Y-%m-%d")
+            day_rows = computer.snapshot(day)
+            L_db.upsert_snapshot(conn, day, day_rows)
+            if push:
+                status, detail = L_push.push_snapshot(day, day_rows)
+                L_db.record_push(conn, day, status, detail)
+                if status == "error":
+                    failed_days.append(day)
+                    _print_push_result(status, f"{day}: {detail}")
+
     n = L_db.upsert_snapshot(conn, target, rows)
     console.print(f"[green]Stored {n} metrics for {target}[/green]")
     _render_snapshot_table(target, rows)
@@ -72,7 +91,7 @@ def collect(
         _print_push_result(status, detail)
     conn.close()
 
-    if push and status == "error":
+    if push and (status == "error" or failed_days):
         # "dry" (no creds configured) is intentional and non-fatal; "error" is a
         # real push failure and must exit non-zero so ledger-collect.service's
         # OnFailure= alert can fire.
@@ -141,6 +160,19 @@ def backfill(
         # overall so ledger-collect.service's OnFailure= alert can fire.
         console.print(f"[red]{push_errors} push(es) failed during backfill[/red]")
         raise typer.Exit(1)
+
+
+@ledger_app.command()
+def repos():
+    """Print every repo the ledger counts, one `name<TAB>path` per line."""
+    from alfred.ledger import sources as S
+
+    found = S.owned_repo_logs()
+    if not found:
+        typer.echo("no git repos found under the configured roots", err=True)
+        raise typer.Exit(1)
+    for name, (path, _) in found.items():
+        typer.echo(f"{name}\t{path}")
 
 
 @ledger_app.command()
