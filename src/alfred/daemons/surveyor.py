@@ -4,6 +4,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -158,6 +161,66 @@ def cluster_labels_isolated(
 # Where the janitor moves absorbed sessions (JanitorDaemon._archive_sessions).
 ARCHIVED_SESSIONS = "_archived/session/"
 
+# A note modified this recently is not cached: a second write inside the same
+# filesystem timestamp tick would leave its stat unchanged. 2 s is the coarsest
+# tick in common use (FAT).
+RACY_WINDOW_NS = 2_000_000_000
+
+
+def _stat_signature(st: os.stat_result) -> tuple[int, ...]:
+    """What must be unchanged for a note's cached hash to be reused. ctime
+    catches the tools that restore mtime after writing."""
+    return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino, st.st_dev)
+
+
+def _iter_notes(
+    vault_path: Path, ignore: set[str], archived_ok: bool
+) -> Iterator[tuple[str, os.DirEntry]]:
+    """Yield ``(rel_path, entry)`` for every note the surveyor looks at.
+
+    Same entries in the same order as filtering ``vault_path.rglob("*.md")``
+    on Python 3.12: hidden files and directories named ``*.md`` included,
+    symlinked directories not entered, unlistable directories skipped. Unlike
+    rglob it does not walk ignored directories, and builds no Path per file.
+    """
+    # Each stack item is one directory's subdirectories: rglob lists all
+    # siblings before it descends into the first of them.
+    stack = [[(str(vault_path), "", False)]] if vault_path.is_dir() else []
+    while stack:
+        children = []
+        for path, prefix, in_ignored in stack.pop():
+            try:
+                it = os.scandir(path)
+            except OSError:
+                continue
+            with it:
+                entries = list(it)
+            subdirs = []
+            for entry in entries:
+                name = entry.name
+                rel = prefix + name.replace("\\", "/")
+                ignored = in_ignored or name in ignore
+                if (
+                    name.endswith(".md")
+                    and (not ignored or (archived_ok and rel.startswith(ARCHIVED_SESSIONS)))
+                    and not is_sync_conflict(name)
+                ):
+                    yield rel, entry
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                rel += "/"
+                # An ignored directory is still entered on the way to, or
+                # inside, the archived sessions.
+                if not ignored or (archived_ok and (
+                    rel.startswith(ARCHIVED_SESSIONS) or ARCHIVED_SESSIONS.startswith(rel)
+                )):
+                    subdirs.append((entry.path, rel, ignored))
+            children.append(subdirs)
+        stack.extend(reversed(children))
+
 
 class SurveyorDaemon(BaseDaemon):
     name = "surveyor"
@@ -170,6 +233,9 @@ class SurveyorDaemon(BaseDaemon):
         self.store = store
         self._embedder = None
         self._bm25 = None
+        # rel_path -> (stat signature, md5), md5 None for daemon-generated notes.
+        self._scan_cache: dict[str, tuple[tuple[int, ...], str | None]] = {}
+        self._last_full_scan: float | None = None  # time.monotonic()
 
     def _get_embedder(self):
         if self._embedder is None:
@@ -234,32 +300,53 @@ class SurveyorDaemon(BaseDaemon):
             await self.save_state()
 
     def _compute_diff(self) -> dict[str, list[str]]:
-        """Scan vault for new/changed/deleted files."""
-        vault_path = self.cfg.vault_path
+        """Scan vault for new/changed/deleted files.
+
+        Reads and hashes only notes whose stat changed since the last scan,
+        except every ``full_scan_interval_s``, when it reads them all.
+        """
         ignore = set(self.cfg.ignore_dirs)
         archived_ok = getattr(self.cfg, "index_archived_sessions", False)
         current: dict[str, str] = {}
 
-        for md_file in vault_path.rglob("*.md"):
-            rel = md_file.relative_to(vault_path)
-            rel_str = str(rel).replace("\\", "/")
-            archived_session = archived_ok and rel_str.startswith(ARCHIVED_SESSIONS)
-            if not archived_session and any(part in ignore for part in rel.parts):
-                continue
-            if is_sync_conflict(md_file):
-                continue
+        started = time.monotonic()
+        full = (
+            self._last_full_scan is None
+            or started - self._last_full_scan >= self.cfg.full_scan_interval_s
+        )
+        cached = {} if full else self._scan_cache
+        # Rebuilt each scan, so notes that vanished or failed to read drop out.
+        cache: dict[str, tuple[tuple[int, ...], str | None]] = {}
+        racy_after = time.time_ns() - RACY_WINDOW_NS
+
+        for rel_str, entry in _iter_notes(self.cfg.vault_path, ignore, archived_ok):
             try:
-                raw = md_file.read_bytes()
-                # Skip LLM-generated files — they must not feed back into the index
-                if is_daemon_generated_raw(raw):
-                    continue
-                current[rel_str] = hashlib.md5(raw).hexdigest()
+                sig = _stat_signature(entry.stat())
+                hit = cached.get(rel_str)
+                keep = hit is not None and hit[0] == sig
+                if not keep:
+                    with open(entry.path, "rb") as f:
+                        raw = f.read()
+                        sig_after = _stat_signature(os.fstat(f.fileno()))
+                    # Skip LLM-generated files — they must not feed back into the index
+                    md5 = None if is_daemon_generated_raw(raw) else hashlib.md5(raw).hexdigest()
+                    hit = (sig, md5)
+                    # Changed mid-read or too fresh to trust: read it again next scan.
+                    keep = sig_after == sig and max(sig[0], sig[1]) < racy_after
             except OSError as e:
                 # An unreadable file drops silently out of `current`, which the
                 # caller reads as "this file no longer exists" — a transient
                 # read error is indistinguishable from a deletion.
                 record_failure("surveyor.file_read_failed", error=e, path=rel_str)
                 continue
+            if keep:
+                cache[rel_str] = hit
+            if hit[1] is not None:
+                current[rel_str] = hit[1]
+
+        self._scan_cache = cache
+        if full:
+            self._last_full_scan = started
 
         known = self.state.state.files
         new = [r for r in current if r not in known]
