@@ -71,6 +71,7 @@ _CONSUMED_KEYS: frozenset[tuple[str, ...]] = frozenset({
     ("surveyor", "embed_dims"),
     ("surveyor", "recluster_timeout_s"),
     ("surveyor", "index_archived_sessions"),
+    ("surveyor", "full_scan_interval_s"),
     ("vector_store",),           # plain-string form
     ("vector_store", "backend"),  # mapping form
     ("query", "top_k"),
@@ -393,6 +394,10 @@ class AlfredConfig:
     # vault before a healthy run would trip it. On expiry the child is killed
     # and the recluster is logged as surveyor.cluster_failed.
     recluster_timeout_s: float = 900.0
+    # The 60 s vault scan re-reads only notes whose stat changed. This is how
+    # often it re-reads every note anyway, in case a change left the stat
+    # alone. 0 reads everything on every scan.
+    full_scan_interval_s: float = 21600.0
     leiden_resolution: float = 1.0
 
     # Vector store backend: "lancedb" (default, no file-lock) or "milvus" (legacy)
@@ -674,6 +679,7 @@ class AlfredConfig:
             cfg.embed_dims = s.get("embed_dims", cfg.embed_dims)
             cfg.recluster_timeout_s = float(s.get("recluster_timeout_s", cfg.recluster_timeout_s))
             cfg.index_archived_sessions = bool(s.get("index_archived_sessions", cfg.index_archived_sessions))
+            cfg.full_scan_interval_s = float(s.get("full_scan_interval_s", cfg.full_scan_interval_s))
 
         # Vector store backend
         if vs := raw.get("vector_store"):
